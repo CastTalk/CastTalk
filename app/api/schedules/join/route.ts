@@ -4,6 +4,8 @@ import { auth } from '@clerk/nextjs';
 import { Query } from 'node-appwrite';
 import crypto from 'crypto';
 import { StreamClient } from '@stream-io/node-sdk';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
+import { invalidateUserScheduleData } from '@/lib/server-cache';
 
 // Never prerender at build time: every request needs the live session/DB.
 export const dynamic = 'force-dynamic';
@@ -19,6 +21,16 @@ function getNotificationId(prefix: string, meetingId: string, suffix?: string | 
 const DATABASE_ID = 'castdb';
 const SCHEDULES_COLLECTION = 'schedules';
 const NOTIFICATIONS_COLLECTION = 'notifications';
+const SCHEDULE_SELECT_FIELDS = [
+  '$id',
+  'meetingId',
+  'title',
+  'description',
+  'startsAt',
+  'duration',
+  'meetingType',
+  'createdBy',
+];
 
 /**
  * POST /api/schedules/join
@@ -34,6 +46,13 @@ export async function POST(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:schedules:join:write',
+      identifier: activeUserId,
+      limit: 20,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { meetingId } = await req.json();
 
@@ -41,18 +60,28 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Meeting ID is required' }, { status: 400 });
     }
 
-    // 1. Look up the original schedule document
-    let schedule;
-    try {
-      schedule = await appwrite.databases.getDocument(DATABASE_ID, SCHEDULES_COLLECTION, meetingId);
-    } catch (err: any) {
-      if (err.code === 404) {
-        return NextResponse.json({ error: 'Schedule not found' }, { status: 404 });
-      }
-      throw err;
+    // Single batched lookup for both the original schedule and the participant copy (avoids 2 sequential DB round-trips)
+    const participantDocId = crypto
+      .createHash('md5')
+      .update(`participant_${meetingId}_${activeUserId}`)
+      .digest('hex');
+
+    const batchRes = await appwrite.databases.listDocuments(
+      DATABASE_ID,
+      SCHEDULES_COLLECTION,
+      [
+        Query.equal('$id', [meetingId, participantDocId]),
+        Query.select(SCHEDULE_SELECT_FIELDS),
+        Query.limit(2),
+      ]
+    );
+
+    const schedule = batchRes.documents.find((d: any) => d.$id === meetingId);
+    if (!schedule) {
+      return NextResponse.json({ error: 'Schedule not found' }, { status: 404 });
     }
 
-    // 2. Check if the user is the host (no need to add themselves)
+    // Check if the user is the host (no need to add themselves)
     if (schedule.createdBy === activeUserId) {
       return NextResponse.json({ 
         success: true, 
@@ -69,13 +98,9 @@ export async function POST(req: Request) {
       });
     }
 
-    // 3. Check if user already has this meeting in their calendar (avoid duplicates)
-    // We use a deterministic document ID based on meetingId + userId
-    const participantDocId = crypto.createHash('md5').update(`participant_${meetingId}_${activeUserId}`).digest('hex');
-    
-    try {
-      const existing = await appwrite.databases.getDocument(DATABASE_ID, SCHEDULES_COLLECTION, participantDocId);
-      // Already exists — return success without creating duplicate
+    // Check if user already has this meeting in their calendar (avoid duplicates)
+    const existing = batchRes.documents.find((d: any) => d.$id === participantDocId);
+    if (existing) {
       return NextResponse.json({ 
         success: true, 
         message: 'This meeting is already in your calendar.',
@@ -89,12 +114,9 @@ export async function POST(req: Request) {
         },
         alreadyAdded: true
       });
-    } catch (err: any) {
-      if (err.code !== 404) throw err;
-      // Document doesn't exist yet — proceed to create
     }
 
-    // 4. Create a participant schedule entry (mirrors the host's schedule but with participant's userId)
+    // Create a participant schedule entry (mirrors the host's schedule but with participant's userId)
     const participantSchedule = await appwrite.databases.createDocument(
       DATABASE_ID,
       SCHEDULES_COLLECTION,
@@ -125,7 +147,7 @@ export async function POST(req: Request) {
       }
     }
 
-    // 5. Create a notification for the participant
+    // Create a notification for the participant
     const formattedTime = new Date(schedule.startsAt).toLocaleString('en-US', {
       month: 'short',
       day: 'numeric',
@@ -147,6 +169,8 @@ export async function POST(req: Request) {
         createdAt: new Date().toISOString()
       }
     ).catch((e: any) => console.error('[Create Join Notification Error]:', e));
+
+    invalidateUserScheduleData(activeUserId);
 
     return NextResponse.json({ 
       success: true, 
@@ -178,6 +202,13 @@ export async function GET(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:schedules:join:get',
+      identifier: activeUserId,
+      limit: 30,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { searchParams } = new URL(req.url);
     const meetingId = searchParams.get('meetingId');
@@ -186,16 +217,28 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: 'Meeting ID is required' }, { status: 400 });
     }
 
-    // Look up the schedule
-    let schedule;
-    try {
-      schedule = await appwrite.databases.getDocument(DATABASE_ID, SCHEDULES_COLLECTION, meetingId);
-    } catch (err: any) {
-      if (err.code === 404) {
-        // Not a scheduled meeting (could be an instant meeting not tracked in schedules)
-        return NextResponse.json({ isScheduled: false });
-      }
-      throw err;
+    // Single batched lookup for both the schedule and participant copy (eliminates 2nd DB round-trip)
+    const participantDocId = crypto
+      .createHash('md5')
+      .update(`participant_${meetingId}_${activeUserId}`)
+      .digest('hex');
+
+    const batchRes = await appwrite.databases.listDocuments(
+      DATABASE_ID,
+      SCHEDULES_COLLECTION,
+      [
+        Query.equal('$id', [meetingId, participantDocId]),
+        Query.select(SCHEDULE_SELECT_FIELDS),
+        Query.limit(2),
+      ]
+    );
+
+    const schedule = batchRes.documents.find((d: any) => d.$id === meetingId);
+    if (!schedule) {
+      return NextResponse.json(
+        { isScheduled: false },
+        { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+      );
     }
 
     const startsAt = new Date(schedule.startsAt);
@@ -203,31 +246,25 @@ export async function GET(req: Request) {
     const isScheduled = schedule.meetingType !== 'instant';
     const isFuture = startsAt.getTime() > now.getTime();
     const isHost = schedule.createdBy === activeUserId;
+    const alreadyAdded = batchRes.documents.some((d: any) => d.$id === participantDocId);
 
-    // Check if user already has this in their calendar
-    const participantDocId = crypto.createHash('md5').update(`participant_${meetingId}_${activeUserId}`).digest('hex');
-    let alreadyAdded = false;
-    try {
-      await appwrite.databases.getDocument(DATABASE_ID, SCHEDULES_COLLECTION, participantDocId);
-      alreadyAdded = true;
-    } catch (err: any) {
-      if (err.code !== 404) throw err;
-    }
-
-    return NextResponse.json({
-      isScheduled,
-      isFuture,
-      isHost,
-      alreadyAdded,
-      schedule: {
-        meetingId: schedule.meetingId,
-        title: schedule.title,
-        description: schedule.description,
-        startsAt: schedule.startsAt,
-        duration: schedule.duration,
-        meetingType: schedule.meetingType,
-      }
-    });
+    return NextResponse.json(
+      {
+        isScheduled,
+        isFuture,
+        isHost,
+        alreadyAdded,
+        schedule: {
+          meetingId: schedule.meetingId,
+          title: schedule.title,
+          description: schedule.description,
+          startsAt: schedule.startsAt,
+          duration: schedule.duration,
+          meetingType: schedule.meetingType,
+        }
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (error: any) {
     console.error('[Check Schedule API Error]:', error);
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });

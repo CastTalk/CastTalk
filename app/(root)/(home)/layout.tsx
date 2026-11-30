@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 const HomeLayout = ({ children }: Readonly<{ children: ReactNode }>) => {
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-white font-geist text-ink">
+    <div className="relative flex h-screen flex-col overflow-hidden bg-white font-geist text-ink">
       <AppNavbar />
 
       <div className="flex w-full flex-1 justify-center overflow-hidden">

@@ -75,6 +75,7 @@ const AppNavbar = () => {
   const [showNotifications, setShowNotifications] = useState(false);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [mobilePanelOpen, setMobilePanelOpen] = useState(false);
+  const [isScrolled, setIsScrolled] = useState(false);
   const { toast } = useToast();
   // Optimistic-write bookkeeping: polls are ignored while a write is in flight
   const pendingMutationsRef = useRef(0);
@@ -151,10 +152,39 @@ const AppNavbar = () => {
     }
   }, [mobilePanelOpen]);
 
-  // Close mobile panel on route change
+  // Close mobile panel & reset scrolled glass header on route change
   useEffect(() => {
     setMobilePanelOpen(false);
+    setIsScrolled(false);
   }, [pathname]);
+
+  // Detect scroll on window OR any main page scroll container (capture phase)
+  useEffect(() => {
+    const handleScroll = (e: Event) => {
+      const target = e.target as HTMLElement | Document | Window | null;
+      let scrolled = false;
+      if (target instanceof HTMLElement) {
+        // Ignore scrolls inside popovers/dropdowns/modals/drawers
+        if (
+          target.closest('.notification-container') ||
+          target.closest('[role="dialog"]') ||
+          target.closest('[data-radix-popper-content-wrapper]')
+        ) {
+          return;
+        }
+        scrolled = target.scrollTop > 8;
+      } else {
+        scrolled = window.scrollY > 8;
+      }
+      setIsScrolled((prev) => (prev === scrolled ? prev : scrolled));
+    };
+    document.addEventListener('scroll', handleScroll, { capture: true, passive: true });
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      document.removeEventListener('scroll', handleScroll, { capture: true });
+      window.removeEventListener('scroll', handleScroll);
+    };
+  }, []);
 
   // Auto-close mobile/tablet panel when screen resizes past lg breakpoint (1024px)
   useEffect(() => {
@@ -167,7 +197,7 @@ const AppNavbar = () => {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Fetch notifications (polling + refresh on tab focus)
+  // Fetch notifications (strictly server-driven — no browser/client caching)
   useEffect(() => {
     // Notifications are database-backed: members only
     if (!user?.id || user.isGuest) return;
@@ -178,12 +208,13 @@ const AppNavbar = () => {
       if (pendingMutationsRef.current > 0) return;
       const versionAtStart = mutationVersionRef.current;
       try {
-        const res = await fetch('/api/notifications');
+        const res = await fetch('/api/notifications', { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           if (data.degraded) return; // Keep existing notifications during transient backend blips
           if (pendingMutationsRef.current > 0 || mutationVersionRef.current !== versionAtStart) return;
-          const formatted = (data.notifications || []).map((n: any) => ({
+          const rawList = data.notifications || [];
+          const formatted = rawList.map((n: any) => ({
             ...n,
             time: formatRelativeTime(n.createdAt)
           }));
@@ -194,16 +225,22 @@ const AppNavbar = () => {
       }
     };
 
-    // Notifications come only from our authenticated API. (The browser used to
-    // subscribe to Appwrite Realtime on the whole collection, which required public
-    // read access and delivered every user's notifications to every browser.)
-    // Poll every 25s while the tab is visible, and refresh as soon as it's shown again.
-    fetchNotifications();
+    // Notifications come only from our authenticated API.
+    // Poll every 60s while the tab is visible (conserves DB & Upstash Free Tier commands),
+    // and refresh on tab return only if > 20s have passed since the last poll.
+    let lastFetchAt = 0;
+    const poll = () => {
+      lastFetchAt = Date.now();
+      void fetchNotifications();
+    };
+    poll();
     const interval = setInterval(() => {
-      if (document.visibilityState === 'visible') fetchNotifications();
-    }, 25000);
+      if (document.visibilityState === 'visible') poll();
+    }, 60_000);
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible') fetchNotifications();
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchAt > 20_000) {
+        poll();
+      }
     };
     document.addEventListener('visibilitychange', handleVisibility);
 
@@ -342,8 +379,22 @@ const AppNavbar = () => {
 
   return (
     <>
-      <div className="w-full relative z-40 flex justify-center border-b border-black/5 bg-white/80 backdrop-blur-md">
-        <header className="flex w-full max-w-[1440px] flex-row justify-between items-center h-[54px] px-4 md:px-6 lg:px-8">
+      <div className="absolute inset-x-0 top-0 z-40 flex justify-center">
+        {/* Solid white top layer: cross-fades cleanly via GPU opacity only */}
+        <div
+          aria-hidden
+          className={`pointer-events-none absolute inset-0 border-b border-black/5 bg-white transform-gpu transition-opacity duration-300 ease-in-out ${
+            isScrolled ? 'opacity-0' : 'opacity-100'
+          }`}
+        />
+        {/* Translucent frosted glass layer: eases smoothly in/out without snapping blur */}
+        <div
+          aria-hidden
+          className={`pointer-events-none absolute inset-0 border-b border-white/55 bg-white/[0.18] backdrop-blur-[8px] shadow-[inset_0_1px_0_rgba(255,255,255,0.6),inset_0_-1px_0_rgba(255,255,255,0.45),0_1px_0_rgba(15,23,42,0.06),0_10px_24px_-14px_rgba(15,23,42,0.16)] transform-gpu transition-opacity duration-300 ease-in-out ${
+            isScrolled ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+        <header className="relative z-10 flex w-full max-w-[1440px] flex-row justify-between items-center h-[54px] px-4 md:px-6 lg:px-8">
           <div className="flex items-center h-full cursor-pointer" onClick={() => handleNavigation('/')}>
             <Logo />
           </div>
@@ -356,7 +407,7 @@ const AppNavbar = () => {
           </div>
 
           <div className="absolute left-1/2 top-1/2 hidden -translate-x-1/2 -translate-y-1/2 lg:block">
-            <NavDock compact pathname={pathname} onNavigate={handleNavigation} />
+            <NavDock compact scrolled={isScrolled} pathname={pathname} onNavigate={handleNavigation} />
           </div>
 
           <div className="flex items-center gap-2 text-slate-800 sm:gap-4">
@@ -371,12 +422,10 @@ const AppNavbar = () => {
                   title="Notifications"
                 >
                   <Bell size={22} weight="regular" />
-                  {visibleNotifications.filter(n => !n.read).length > 0 ? (
+                  {visibleNotifications.filter(n => !n.read).length > 0 && (
                     <span className="absolute top-0.5 right-0.5 min-w-4 h-4 px-1 flex items-center justify-center rounded-full bg-[#f97316] text-[9px] font-bold text-white ring-2 ring-white">
                       {visibleNotifications.filter(n => !n.read).length}
                     </span>
-                  ) : (
-                    <span className="absolute top-1.5 right-1.5 size-2 rounded-full bg-[#f97316] ring-2 ring-white" />
                   )}
                 </button>
 

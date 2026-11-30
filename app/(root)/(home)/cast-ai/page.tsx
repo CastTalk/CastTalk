@@ -11,6 +11,7 @@ import { TextAnimate } from '@/components/ui/text-animate';
 import { useStreamVideoClient } from '@stream-io/video-react-sdk';
 import Plan, { Task } from '@/components/ui/agent-plan';
 import CastTalkModal from '@/components/CastTalkModal';
+import FormattedAIText from '@/components/FormattedAIText';
 
 interface Message {
   id: string;
@@ -744,18 +745,39 @@ export default function CastAIPage() {
       }
     }
 
+    // Casual greetings / small talk shouldn't launch the multi-step governance plan
+    // or "working hard" cloud mascot even if Automate mode is toggled on.
+    const cleanedLower = cleanText
+      .toLowerCase()
+      .replace(/[^a-z0-9\s']/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const isCasualGreeting =
+      cleanedLower.length > 0 &&
+      !/\b(schedule|create|book|setup|set up|event|meeting|appointment|calendar|remind|reminder|todo|task|invite|call|sync|cancel|delete|reschedule|update|modify|change|slot|week|summarize|summary|agenda|upcoming)\b/.test(
+        cleanedLower
+      ) &&
+      (
+        /^(hi|hii+|hello|helo|hey|heyy+|yo|sup|what'?s up|whats up|hiya|howdy)(\s+(there|thre|castai|ai|bot|mate|bro|buddy|friend))?$/.test(cleanedLower) ||
+        /^good\s+(morning|afternoon|evening|night|day)(\s+\w+)?$/.test(cleanedLower) ||
+        /^(how\s+are\s+you|how'?s\s+it\s+going|kamusta|kumusta|musta)(\s+\w+)*$/.test(cleanedLower) ||
+        /^(thanks|thank\s+you|thx|ty|ok|okay|k|cool|nice|great|awesome|got\s+it|alright|sure|yes|no|yep|nope|bye|goodbye|test|testing)$/.test(cleanedLower) ||
+        /^(who\s+are\s+you|what\s+can\s+you\s+do|what\s+are\s+you)$/.test(cleanedLower)
+      );
+    const effectiveClientMode = isCasualGreeting ? undefined : mode;
+
     const userMsg: Message = {
       id: `msg-user-${Date.now()}`,
       sender: 'user',
       text: cleanText,
       timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-      mode
+      mode: effectiveClientMode
     };
 
     setMessages((prev) => [...prev, userMsg]);
     setIsTyping(true);
     if (moodTimerRef.current) window.clearTimeout(moodTimerRef.current);
-    setMascotMood(mode === 'think' ? 'hard' : mode === 'search' ? 'thinking' : 'easy');
+    setMascotMood(effectiveClientMode === 'think' ? 'hard' : effectiveClientMode === 'search' ? 'thinking' : 'easy');
 
     const aiMessageId = `msg-ai-${Date.now()}`;
     const initialAiMsg: Message = {
@@ -763,8 +785,8 @@ export default function CastAIPage() {
       sender: 'ai',
       text: '',
       timestamp: new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }),
-      mode,
-      tasks: mode === 'think' ? getClientCustomTasks(cleanText) : undefined
+      mode: effectiveClientMode,
+      tasks: effectiveClientMode === 'think' ? getClientCustomTasks(cleanText) : undefined
     };
 
     setMessages((prev) => [...prev, initialAiMsg]);
@@ -1379,7 +1401,7 @@ The event has been successfully deleted/cancelled and removed from your dashboar
 
       {messages.length === 0 ? (
         // Empty Welcome Screen & Input fitted cleanly within a single viewport
-        <div className="flex-1 flex flex-col items-center relative z-10 px-4 md:px-6 lg:px-8 py-3 sm:py-5 max-h-full overflow-y-auto select-none">
+        <div className="flex-1 flex flex-col items-center relative z-10 px-4 md:px-6 lg:px-8 pt-[calc(54px+0.75rem)] pb-3 sm:pt-[calc(54px+1.25rem)] sm:pb-5 max-h-full overflow-y-auto select-none">
           {/* Clean Central Container */}
           <div className="my-auto w-full max-w-[840px] flex flex-col items-center gap-[clamp(2rem,7.5vh,4.25rem)]">
             <motion.div 
@@ -1418,7 +1440,7 @@ The event has been successfully deleted/cancelled and removed from your dashboar
       ) : (
         // Chat Mode - Scrollable conversation list and fixed bottom input bar
         <div className="flex-1 overflow-y-auto no-scrollbar relative z-10 min-h-0 flex flex-col">
-          <div className="flex-1 flex justify-center px-4 md:px-6 lg:px-8 py-6">
+          <div className="flex-1 flex justify-center px-4 md:px-6 lg:px-8 pt-[calc(54px+1.5rem)] pb-6">
             <div className="w-full max-w-[720px] flex flex-col gap-6 py-6 pb-36">
               {messages.map((msg) => {
                 // Don't render empty AI placeholder messages — the typing indicator handles the loading state
@@ -1467,7 +1489,7 @@ The event has been successfully deleted/cancelled and removed from your dashboar
                       </div>
                     ) : (
                       <div className="flex flex-col gap-3 py-2 font-serif text-[16px] leading-relaxed text-ink">
-                        {msg.text && <p className="whitespace-pre-line">{msg.text}</p>}
+                        {msg.text && <FormattedAIText text={msg.text} tone="light" />}
                         
                         {/* If text is empty (processing in progress), render the plan directly */}
                         {!msg.text && msg.tasks && (
@@ -1581,161 +1603,211 @@ The event has been successfully deleted/cancelled and removed from your dashboar
             exit={{ opacity: 0 }}
             className="fixed inset-0 z-50 flex items-center justify-center p-4"
           >
-            {/* Backdrop overlay */}
+            {/* Light frosted backdrop matching CastTalkModal */}
             <motion.div
               key="history-modal-backdrop"
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
               onClick={() => setShowHistoryModal(false)}
-              className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+              className="absolute inset-0 bg-[#f4f4f5]/55 backdrop-blur-[6px]"
             />
 
-            {/* Modal Content */}
+            {/* Modal Bezel Shell matching CastTalk theme */}
             <motion.div
               key="history-modal-content"
               initial={{ opacity: 0, scale: 0.95, y: 10 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 10 }}
-              transition={{ type: 'spring', duration: 0.3 }}
-              className="relative w-full max-w-[550px] max-h-[80vh] flex flex-col bg-white/95 border border-slate-200/80 shadow-2xl rounded-2xl overflow-hidden z-10"
+              exit={{ opacity: 0, scale: 0.97, y: 6 }}
+              transition={{ duration: 0.35, ease: [0.075, 0.82, 0.165, 1] }}
+              className="relative z-10 w-full max-w-[560px] rounded-[20px] bg-[#fafafa]/90 p-1 font-geist text-ink shadow-[0_40px_100px_-30px_rgba(154,52,18,0.36),0_0_0_1px_rgba(0,0,0,0.04)] backdrop-blur-xl"
             >
-              {/* Header Search Area */}
-              <div className="p-4 border-b border-slate-100 flex items-center gap-3">
-                <Search className="size-5 text-slate-400 shrink-0" />
-                <input
-                  type="text"
-                  placeholder="Search all convos..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full text-base bg-transparent text-slate-800 placeholder:text-slate-400 focus:outline-none"
-                  autoFocus
+              <div className="relative flex max-h-[80vh] flex-col overflow-hidden rounded-2xl border-[0.8px] border-[#e0e0e0] bg-white">
+                {/* Soft warm ember glow */}
+                <div
+                  aria-hidden
+                  className="pointer-events-none absolute -bottom-28 -left-20 size-72 rounded-full bg-[radial-gradient(closest-side,rgba(249,115,22,0.14),rgba(253,230,138,0.12)_60%,transparent)] blur-2xl"
                 />
-                <button
-                  onClick={startNewChat}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-ink text-white hover:bg-ink-soft text-xs font-semibold shrink-0 transition-all shadow-sm"
-                >
-                  <Plus className="size-3.5" />
-                  <span>New chat</span>
-                </button>
-              </div>
 
-              {/* Body List Area */}
-              <div className="flex-1 overflow-y-auto p-4 space-y-6 no-scrollbar min-h-0">
-                {isLoadingHistory ? (
-                  <div className="flex flex-col items-center justify-center py-20 text-slate-400 gap-2">
-                    <Loader2 className="size-8 animate-spin text-slate-500" />
-                    <span className="text-sm font-medium">Loading history...</span>
-                  </div>
-                ) : (() => {
-                  const filteredThreads = chatThreads.filter(thread => 
-                    thread.title.toLowerCase().includes(searchQuery.toLowerCase())
-                  );
+                {/* Header Search Area */}
+                <div className="relative z-10 flex items-center gap-3 border-b border-black/[0.06] px-4 py-3.5">
+                  <Search className="size-4 shrink-0 text-ember/80" />
+                  <input
+                    type="text"
+                    placeholder="Search all conversations..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full bg-transparent text-[14.5px] text-ink placeholder:text-ink-muted/70 focus:outline-none"
+                    autoFocus
+                  />
+                  <button
+                    onClick={startNewChat}
+                    className="flex shrink-0 items-center gap-1.5 rounded-full bg-ink px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-ink-soft active:scale-[0.98]"
+                  >
+                    <Plus className="size-3.5" />
+                    <span>New chat</span>
+                  </button>
+                </div>
 
-                  if (filteredThreads.length === 0) {
-                    return (
-                      <div className="flex flex-col items-center justify-center py-20 text-slate-400 text-center">
-                        <MessageSquare className="size-10 text-slate-300 mb-2" />
-                        <span className="text-sm font-medium">No conversations found</span>
-                      </div>
+                {/* Body List Area */}
+                <div className="relative z-10 flex-1 overflow-y-auto p-3.5 space-y-5 no-scrollbar min-h-0">
+                  {isLoadingHistory ? (
+                    <div className="flex flex-col items-center justify-center py-20 text-ink-muted gap-2">
+                      <Loader2 className="size-7 animate-spin text-ember" />
+                      <span className="font-mono text-xs uppercase tracking-wider">Loading history...</span>
+                    </div>
+                  ) : (() => {
+                    const filteredThreads = chatThreads.filter(thread => 
+                      thread.title.toLowerCase().includes(searchQuery.toLowerCase())
                     );
-                  }
 
-                  const { pinned, groups } = groupThreads(filteredThreads);
-
-                  return (
-                    <>
-                      {/* Pinned Section */}
-                      {pinned.length > 0 && (
-                        <div className="space-y-2">
-                          <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider px-1">Pinned</h3>
-                          <div className="space-y-1">
-                            {pinned.map((thread) => (
-                              <div
-                                key={thread.id}
-                                className="group flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-slate-50 transition-colors cursor-pointer border border-transparent hover:border-slate-100"
-                                onClick={() => loadChatThread(thread.id)}
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <MessageSquare className="size-4 text-slate-400 shrink-0" />
-                                  <span className="text-sm font-medium text-slate-700 truncate">{thread.title}</span>
-                                </div>
-                                <div className="flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      togglePinChat(thread.id, thread.pinned);
-                                    }}
-                                    className="p-1 hover:bg-slate-200/60 rounded text-slate-400 hover:text-slate-700 transition-colors"
-                                    title="Unpin conversation"
-                                  >
-                                    <Pin className="size-3.5 fill-slate-400 text-slate-400" />
-                                  </button>
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      deleteChatThread(thread.id);
-                                    }}
-                                    className="p-1 hover:bg-red-50 rounded text-slate-400 hover:text-red-600 transition-colors"
-                                    title="Delete conversation"
-                                  >
-                                    <Trash2 className="size-3.5" />
-                                  </button>
-                                </div>
-                              </div>
-                            ))}
+                    if (filteredThreads.length === 0) {
+                      return (
+                        <div className="flex flex-col items-center justify-center py-20 text-ink-muted text-center">
+                          <div className="mb-3 flex size-12 items-center justify-center rounded-2xl border border-[#f97316]/20 bg-[#fff4eb] text-ember">
+                            <MessageSquare className="size-5" />
                           </div>
+                          <span className="font-pixel text-base text-ink">No conversations found</span>
+                          <span className="mt-1 font-serif text-sm text-ink-muted">Start a fresh chat with CastAI above.</span>
                         </div>
-                      )}
+                      );
+                    }
 
-                      {/* Date Groups */}
-                      {Object.entries(groups).map(([groupName, threads]) => {
-                        if (threads.length === 0) return null;
-                        return (
-                          <div key={groupName} className="space-y-2">
-                            <h3 className="text-xs font-semibold text-slate-400 tracking-wider px-1">{groupName}</h3>
+                    const { pinned, groups } = groupThreads(filteredThreads);
+
+                    return (
+                      <>
+                        {/* Pinned Section */}
+                        {pinned.length > 0 && (
+                          <div className="space-y-1.5">
+                            <h3 className="m-0 px-2.5 font-mono text-[10.5px] font-medium uppercase tracking-wider text-ember-deep/75">
+                              Pinned
+                            </h3>
                             <div className="space-y-1">
-                              {threads.map((thread) => (
-                                <div
-                                  key={thread.id}
-                                  className="group flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-slate-50 transition-colors cursor-pointer border border-transparent hover:border-slate-100"
-                                  onClick={() => loadChatThread(thread.id)}
-                                >
-                                  <div className="flex items-center gap-2.5 min-w-0">
-                                    <MessageSquare className="size-4 text-slate-400 shrink-0" />
-                                    <span className="text-sm font-medium text-slate-700 truncate">{thread.title}</span>
+                              {pinned.map((thread) => {
+                                const isActive = activeChatId === thread.id;
+                                return (
+                                  <div
+                                    key={thread.id}
+                                    className={`group flex items-center justify-between rounded-xl border px-3 py-2.5 transition-all duration-150 cursor-pointer ${
+                                      isActive
+                                        ? 'border-[#f97316]/30 bg-[#fff4eb] shadow-[0_2px_10px_-6px_rgba(249,115,22,0.35)]'
+                                        : 'border-transparent hover:border-[#f97316]/25 hover:bg-[#fff6ee]'
+                                    }`}
+                                    onClick={() => loadChatThread(thread.id)}
+                                  >
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <MessageSquare
+                                        className={`size-4 shrink-0 transition-colors ${
+                                          isActive ? 'text-ember' : 'text-ink-muted/70 group-hover:text-ember'
+                                        }`}
+                                      />
+                                      <span
+                                        className={`truncate text-[14px] font-medium transition-colors ${
+                                          isActive ? 'text-ember-deep' : 'text-ink-soft group-hover:text-ink'
+                                        }`}
+                                      >
+                                        {thread.title}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          togglePinChat(thread.id, thread.pinned);
+                                        }}
+                                        className="rounded-lg p-1.5 text-ember transition-colors hover:bg-[#f97316]/15 hover:text-ember-deep"
+                                        title="Unpin conversation"
+                                      >
+                                        <Pin className="size-3.5 fill-current" />
+                                      </button>
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          deleteChatThread(thread.id);
+                                        }}
+                                        className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-red-50 hover:text-red-600"
+                                        title="Delete conversation"
+                                      >
+                                        <Trash2 className="size-3.5" />
+                                      </button>
+                                    </div>
                                   </div>
-                                  <div className="flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        togglePinChat(thread.id, thread.pinned);
-                                      }}
-                                      className="p-1 hover:bg-slate-200/60 rounded text-slate-400 hover:text-slate-700 transition-colors"
-                                      title="Pin conversation"
-                                    >
-                                      <Pin className="size-3.5 text-slate-400 hover:text-slate-600" />
-                                    </button>
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        deleteChatThread(thread.id);
-                                      }}
-                                      className="p-1 hover:bg-red-50 rounded text-slate-400 hover:text-red-600 transition-colors"
-                                      title="Delete conversation"
-                                    >
-                                      <Trash2 className="size-3.5" />
-                                    </button>
-                                  </div>
-                                </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           </div>
-                        );
-                      })}
-                    </>
-                  );
-                })()}
+                        )}
+
+                        {/* Date Groups */}
+                        {Object.entries(groups).map(([groupName, threads]) => {
+                          if (threads.length === 0) return null;
+                          return (
+                            <div key={groupName} className="space-y-1.5">
+                              <h3 className="m-0 px-2.5 font-mono text-[10.5px] font-medium uppercase tracking-wider text-ink-muted">
+                                {groupName}
+                              </h3>
+                              <div className="space-y-1">
+                                {threads.map((thread) => {
+                                  const isActive = activeChatId === thread.id;
+                                  return (
+                                    <div
+                                      key={thread.id}
+                                      className={`group flex items-center justify-between rounded-xl border px-3 py-2.5 transition-all duration-150 cursor-pointer ${
+                                        isActive
+                                          ? 'border-[#f97316]/30 bg-[#fff4eb] shadow-[0_2px_10px_-6px_rgba(249,115,22,0.35)]'
+                                          : 'border-transparent hover:border-[#f97316]/25 hover:bg-[#fff6ee]'
+                                      }`}
+                                      onClick={() => loadChatThread(thread.id)}
+                                    >
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        <MessageSquare
+                                          className={`size-4 shrink-0 transition-colors ${
+                                            isActive ? 'text-ember' : 'text-ink-muted/70 group-hover:text-ember'
+                                          }`}
+                                        />
+                                        <span
+                                          className={`truncate text-[14px] font-medium transition-colors ${
+                                            isActive ? 'text-ember-deep' : 'text-ink-soft group-hover:text-ink'
+                                          }`}
+                                        >
+                                          {thread.title}
+                                        </span>
+                                      </div>
+                                      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                                        <button
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            togglePinChat(thread.id, thread.pinned);
+                                          }}
+                                          className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-[#f97316]/15 hover:text-ember-deep"
+                                          title="Pin conversation"
+                                        >
+                                          <Pin className="size-3.5" />
+                                        </button>
+                                        <button
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            deleteChatThread(thread.id);
+                                          }}
+                                          className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-red-50 hover:text-red-600"
+                                          title="Delete conversation"
+                                        >
+                                          <Trash2 className="size-3.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </>
+                    );
+                  })()}
+                </div>
               </div>
             </motion.div>
           </motion.div>

@@ -4,6 +4,8 @@ import { auth } from '@clerk/nextjs';
 import { Query, ID } from 'node-appwrite';
 import crypto from 'crypto';
 import { getUserEmail, send1HourPrepEmail, sendTomorrowReminderEmail } from '@/lib/mail-templates';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
+import { getOrFetch, invalidateCache } from '@/lib/server-cache';
 
 // Never prerender at build time: every request needs the live session/DB.
 export const dynamic = 'force-dynamic';
@@ -16,6 +18,54 @@ function getNotificationId(prefix: string, meetingId: string, suffix?: string | 
 
 const DATABASE_ID = 'castdb';
 const COLLECTION_ID = 'notifications';
+const ALL_PREFIXES = ['sched', 'prep', 'soon', 'started', 'past', 'done', 'email_1h', 'email_24h'];
+
+/** Every matching document ID, following cursors with projection (no SELECT *). */
+async function listAllDocumentIds(queries: string[], max = 1000): Promise<string[]> {
+  const ids: string[] = [];
+  let cursor: string | undefined;
+  while (ids.length < max) {
+    const page = await appwrite.databases.listDocuments(DATABASE_ID, COLLECTION_ID, [
+      ...queries,
+      Query.select(['$id']),
+      Query.limit(100),
+      ...(cursor ? [Query.cursorAfter(cursor)] : []),
+    ]);
+    for (const d of page.documents) ids.push(d.$id);
+    if (page.documents.length < 100) break;
+    cursor = page.documents[page.documents.length - 1].$id;
+  }
+  return ids;
+}
+
+/** Single-batch existence check (eliminates N+1 getDocument loops, projects $id only). */
+async function findExistingIds(ids: string[]) {
+  const existing = new Set<string>();
+  if (ids.length === 0) return existing;
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    chunks.push(ids.slice(i, i + 100));
+  }
+  const pages = await Promise.all(
+    chunks.map((chunk) =>
+      appwrite.databases.listDocuments(DATABASE_ID, COLLECTION_ID, [
+        Query.equal('$id', chunk),
+        Query.select(['$id']),
+        Query.limit(100),
+      ])
+    )
+  );
+  for (const res of pages) {
+    for (const d of res.documents) existing.add(d.$id);
+  }
+  return existing;
+}
+
+const appwriteErrorResponse = (error: any, label: string) => {
+  console.error(`[${label}]:`, error?.code, error?.type, error?.message);
+  const status = typeof error?.code === 'number' && error.code >= 400 && error.code < 600 ? error.code : 500;
+  return NextResponse.json({ error: error?.message || 'Internal Server Error', type: error?.type }, { status });
+};
 
 export async function GET(req: Request) {
   try {
@@ -24,33 +74,42 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    // 1 & 2. Fetch current notifications and user schedules in parallel
-    const [response, schedulesResponse] = await Promise.all([
-      appwrite.databases.listDocuments(
-        DATABASE_ID,
-        COLLECTION_ID,
-        [
-          Query.equal('userId', userId),
-          Query.orderDesc('createdAt'),
-          Query.limit(100)
-        ]
-      ),
-      appwrite.databases.listDocuments(
-        DATABASE_ID,
-        'schedules',
-        [
-          Query.equal('createdBy', userId),
-          Query.orderDesc('startsAt'),
-          Query.limit(100)
-        ]
-      ),
-    ]);
+    const rl = checkRateLimit({
+      namespace: 'db:notifs:get',
+      identifier: userId,
+      limit: 30,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
-    const existingNotifIds = new Set(response.documents.map((doc: any) => doc.$id));
+    // Server-side cache (90s TTL > 60s poll interval so idle polls hit cache instead of missing;
+    // invalidated immediately on every write or schedule change so zero staleness).
+    const notifications = await getOrFetch(
+      `notifications:${userId}`,
+      90_000,
+      async () => {
+        const now = new Date();
+        const nowMs = now.getTime();
+        const cutoffMs = 24 * 60 * 60 * 1000;
+        const cutoffIso = new Date(nowMs - cutoffMs).toISOString();
 
-    const now = new Date();
-    const nowMs = now.getTime();
-    const cutoffMs = 24 * 60 * 60 * 1000; // Only generate notifications for events in the last 24 hours
+        // SARGable range query on indexed (createdBy, startsAt) with explicit column projection
+        const schedulesResponse = await appwrite.databases.listDocuments(
+          DATABASE_ID,
+          'schedules',
+          [
+            Query.equal('createdBy', userId),
+            Query.greaterThanEqual('startsAt', cutoffIso),
+            Query.orderDesc('startsAt'),
+            Query.select(['$id', '$createdAt', 'meetingId', 'title', 'description', 'startsAt', 'duration', 'meetingType']),
+            Query.limit(100)
+          ]
+        );
+
+        const candidateIds = schedulesResponse.documents
+          .filter((s: any) => s.meetingId)
+          .flatMap((s: any) => ALL_PREFIXES.map((p) => getNotificationId(p, s.meetingId)));
+        const existingNotifIds = await findExistingIds(candidateIds);
 
     // Lazy-load email from Clerk ONLY if a schedule actually needs a reminder email right now
     let resolvedUserEmail: string | null | undefined;
@@ -115,8 +174,8 @@ export async function GET(req: Request) {
         }
       }
 
-      // EMAIL 2: 1-Hour Prep Reminder Email (between 30m and 60m away)
-      if (diffMins > 30 && diffMins <= 60) {
+      // EMAIL 2: 1-Hour Prep Reminder Email (starts within 5m to 65m; deduped by deterministic ID)
+      if (diffMins > 5 && diffMins <= 65) {
         const email1hId = getNotificationId('email_1h', meetingId);
         if (!existingNotifIds.has(email1hId)) {
           const userEmail = await getEmailLazy();
@@ -309,27 +368,25 @@ export async function GET(req: Request) {
       }
     }
 
-    // Wait for all newly generated notifications to be created in DB, and only
-    // re-query Appwrite when new notifications were actually inserted.
-    let finalDocuments = response.documents.slice(0, 50);
+    // Wait for all newly generated notifications to be created in DB
     if (notificationPromises.length > 0) {
       await Promise.all(notificationPromises);
-      const finalResponse = await appwrite.databases.listDocuments(
-        DATABASE_ID,
-        COLLECTION_ID,
-        [
-          Query.equal('userId', userId),
-          Query.orderDesc('createdAt'),
-          Query.limit(50)
-        ]
-      );
-      finalDocuments = finalResponse.documents;
     }
 
-    // Work out where tapping each notification should go. Schedule-based
-    // notification IDs are md5(`${prefix}_${meetingId}`), so rebuilding those IDs
-    // from the user's schedules maps every notification — including ones created
-    // before this existed — back to its meeting without a schema change.
+    // Fetch the latest 50 visible (non-deleted) notifications using explicit projection (no SELECT *)
+    const finalResponse = await appwrite.databases.listDocuments(
+      DATABASE_ID,
+      COLLECTION_ID,
+      [
+        Query.equal('userId', userId),
+        Query.notEqual('type', 'deleted'),
+        Query.orderDesc('createdAt'),
+        Query.select(['$id', 'text', 'read', 'type', 'createdAt']),
+        Query.limit(50)
+      ]
+    );
+    const finalDocuments = finalResponse.documents;
+
     const NOTIFICATION_PREFIXES = ['sched', 'prep', 'soon', 'started', 'past', 'done', 'email_1h', 'email_24h'];
     const scheduleByNotificationId = new Map<string, any>();
     for (const schedule of schedulesResponse.documents) {
@@ -339,7 +396,7 @@ export async function GET(req: Request) {
       }
     }
 
-    const JOINABLE_BEFORE_MS = 30 * 60000; // "starts in < 30 min" alerts can be joined
+    const JOINABLE_BEFORE_MS = 30 * 60000;
     const hrefFor = (docId: string): string => {
       const schedule = scheduleByNotificationId.get(docId);
       if (!schedule) return '/upcoming';
@@ -349,7 +406,7 @@ export async function GET(req: Request) {
       return isJoinableNow ? `/meeting/${encodeURIComponent(schedule.meetingId)}` : '/upcoming';
     };
 
-    const notifications = finalDocuments.map((doc: any) => ({
+    return finalDocuments.map((doc: any) => ({
       id: doc.$id,
       text: doc.text,
       read: doc.read,
@@ -357,8 +414,13 @@ export async function GET(req: Request) {
       createdAt: doc.createdAt,
       href: hrefFor(doc.$id),
     }));
+      }
+    );
 
-    return NextResponse.json({ notifications });
+    return NextResponse.json(
+      { notifications },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (error: any) {
     console.warn('[Get Notifications Warning]: Appwrite unreachable, returning fallback:', error?.message || error);
     return NextResponse.json({ notifications: [], degraded: true }, { status: 200 });
@@ -371,6 +433,13 @@ export async function POST(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:notifs:write',
+      identifier: activeUserId,
+      limit: 30,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { text, type } = await req.json();
     if (!text || !type) {
@@ -390,10 +459,10 @@ export async function POST(req: Request) {
       }
     );
 
+    invalidateCache(`notifications:${activeUserId}`);
     return NextResponse.json({ success: true, notification: newDoc });
   } catch (error: any) {
-    console.error('[Create Notification Error]:', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    return appwriteErrorResponse(error, 'Create Notification Error');
   }
 }
 
@@ -403,50 +472,66 @@ export async function PUT(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:notifs:write',
+      identifier: activeUserId,
+      limit: 30,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { ids, markAll } = await req.json();
 
     if (markAll) {
-      // Fetch all unread notifications for active user to verify access
-      const unread = await appwrite.databases.listDocuments(
-        DATABASE_ID,
-        COLLECTION_ID,
-        [
-          Query.equal('userId', activeUserId),
-          Query.equal('read', false)
-        ]
-      );
-      
-      const updates = unread.documents.map(async (doc) => {
-        return appwrite.databases.updateDocument(
-          DATABASE_ID,
-          COLLECTION_ID,
-          doc.$id,
-          { read: true }
+      // Paginate IDs only (no SELECT *) using indexed (userId, read, type)
+      const unreadIds = await listAllDocumentIds([
+        Query.equal('userId', activeUserId),
+        Query.equal('read', false),
+        Query.notEqual('type', 'deleted'),
+      ]);
+
+      for (let i = 0; i < unreadIds.length; i += 10) {
+        const batch = unreadIds.slice(i, i + 10);
+        await Promise.all(
+          batch.map((docId) =>
+            appwrite.databases
+              .updateDocument(DATABASE_ID, COLLECTION_ID, docId, { read: true })
+              .catch((err: any) => {
+                if (err?.code !== 404) throw err;
+              })
+          )
         );
-      });
-      await Promise.all(updates);
-      return NextResponse.json({ success: true, message: 'All notifications marked as read' });
+      }
+      invalidateCache(`notifications:${activeUserId}`);
+      return NextResponse.json({ success: true, updated: unreadIds.length, message: 'All notifications marked as read' });
     }
 
-    if (!ids || !Array.isArray(ids)) {
+    if (!ids || !Array.isArray(ids) || ids.length === 0) {
       return NextResponse.json({ error: 'Invalid notification IDs' }, { status: 400 });
     }
 
-    // Verify all target docs belong to activeUserId first before updating!
-    const verificationAndUpdates = ids.map(async (id) => {
-      const doc = await appwrite.databases.getDocument(DATABASE_ID, COLLECTION_ID, id);
-      if (doc.userId !== activeUserId) {
-        throw new Error(`Unauthorized update request for document ${id}`);
-      }
-      return appwrite.databases.updateDocument(DATABASE_ID, COLLECTION_ID, id, { read: true });
-    });
+    // Batch ownership verification in ONE query (eliminates N+1 getDocument loop)
+    const owned = await appwrite.databases.listDocuments(DATABASE_ID, COLLECTION_ID, [
+      Query.equal('$id', ids.slice(0, 100)),
+      Query.equal('userId', activeUserId),
+      Query.select(['$id']),
+      Query.limit(100),
+    ]);
 
-    await Promise.all(verificationAndUpdates);
+    await Promise.all(
+      owned.documents.map((d: any) =>
+        appwrite.databases
+          .updateDocument(DATABASE_ID, COLLECTION_ID, d.$id, { read: true })
+          .catch((err: any) => {
+            if (err?.code !== 404) throw err;
+          })
+      )
+    );
+
+    invalidateCache(`notifications:${activeUserId}`);
     return NextResponse.json({ success: true });
   } catch (error: any) {
-    console.error('[Update Notifications Error]:', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    return appwriteErrorResponse(error, 'Update Notifications Error');
   }
 }
 
@@ -456,43 +541,62 @@ export async function DELETE(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:notifs:write',
+      identifier: activeUserId,
+      limit: 30,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { searchParams } = new URL(req.url);
     const id = searchParams.get('id');
     const clearAll = searchParams.get('clearAll');
 
     if (clearAll === 'true') {
-      // Clear all notifications for activeUserId (soft delete to prevent regeneration)
-      const userNotifs = await appwrite.databases.listDocuments(
-        DATABASE_ID,
-        COLLECTION_ID,
-        [
-          Query.equal('userId', activeUserId),
-          Query.limit(100)
-        ]
-      );
-      const softDeletes = userNotifs.documents.map(async (doc) => {
-        return appwrite.databases.updateDocument(DATABASE_ID, COLLECTION_ID, doc.$id, { type: 'deleted' });
-      });
-      await Promise.all(softDeletes);
-      return NextResponse.json({ success: true, message: 'All notifications cleared' });
+      // Soft-delete ALL visible notifications (ID projection only)
+      const userNotifIds = await listAllDocumentIds([
+        Query.equal('userId', activeUserId),
+        Query.notEqual('type', 'deleted'),
+      ]);
+      for (let i = 0; i < userNotifIds.length; i += 10) {
+        const batch = userNotifIds.slice(i, i + 10);
+        await Promise.all(
+          batch.map((docId) =>
+            appwrite.databases
+              .updateDocument(DATABASE_ID, COLLECTION_ID, docId, { type: 'deleted', read: true })
+              .catch((err: any) => {
+                if (err?.code !== 404) throw err;
+              })
+          )
+        );
+      }
+      invalidateCache(`notifications:${activeUserId}`);
+      return NextResponse.json({ success: true, cleared: userNotifIds.length, message: 'All notifications cleared' });
     }
 
     if (!id) {
       return NextResponse.json({ error: 'Notification ID is required' }, { status: 400 });
     }
 
-    // Security check: verify document belongs to activeUserId
-    const doc = await appwrite.databases.getDocument(DATABASE_ID, COLLECTION_ID, id);
-    if (doc.userId !== activeUserId) {
+    // Single projected ownership check
+    const match = await appwrite.databases.listDocuments(DATABASE_ID, COLLECTION_ID, [
+      Query.equal('$id', id),
+      Query.select(['$id', 'userId']),
+      Query.limit(1),
+    ]);
+    if (match.documents.length === 0) {
+      invalidateCache(`notifications:${activeUserId}`);
+      return NextResponse.json({ success: true, message: 'Notification already deleted' });
+    }
+    if (match.documents[0].userId !== activeUserId) {
       return NextResponse.json({ error: 'Unauthorized: Notification belongs to a different user' }, { status: 403 });
     }
 
-    // Soft delete notification by setting its type to 'deleted' so it doesn't get regenerated by GET
-    await appwrite.databases.updateDocument(DATABASE_ID, COLLECTION_ID, id, { type: 'deleted' });
+    await appwrite.databases.updateDocument(DATABASE_ID, COLLECTION_ID, id, { type: 'deleted', read: true });
+    invalidateCache(`notifications:${activeUserId}`);
     return NextResponse.json({ success: true, message: 'Notification marked as deleted' });
   } catch (error: any) {
-    console.error('[Delete Notification Error]:', error);
-    return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
+    return appwriteErrorResponse(error, 'Delete Notification Error');
   }
 }

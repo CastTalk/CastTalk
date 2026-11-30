@@ -24,6 +24,7 @@ const NavDock = ({
   className,
   layoutId = 'nav-dock-active',
   compact = false,
+  scrolled = false,
 }: {
   pathname: string;
   onNavigate: (route: string) => void;
@@ -31,12 +32,18 @@ const NavDock = ({
   layoutId?: string;
   /** Header-height version (36px items) */
   compact?: boolean;
+  /** Sync translucent glass styling with the scrolled header */
+  scrolled?: boolean;
 }) => (
   <nav
     aria-label="Main"
     className={cn(
-      'flex items-center gap-1.5 border border-black/[0.07] bg-white/90 backdrop-blur-md',
-      compact ? 'rounded-xl px-1.5 py-1 shadow-[0_4px_14px_-8px_rgba(154,52,18,0.3)]' : 'rounded-2xl px-2 py-1.5 shadow-[0_10px_30px_-14px_rgba(154,52,18,0.35)]',
+      'flex items-center border transition-[background-color,border-color,box-shadow] duration-300 ease-in-out',
+      compact
+        ? scrolled
+          ? 'gap-2 rounded-xl border-white/55 bg-white/[0.18] px-2.5 py-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.55),0_4px_14px_-8px_rgba(15,23,42,0.16)] lg:gap-2.5 lg:px-3'
+          : 'gap-2 rounded-xl border-black/[0.07] bg-white px-2.5 py-1 shadow-[0_4px_14px_-8px_rgba(154,52,18,0.3)] lg:gap-2.5 lg:px-3'
+        : 'gap-1.5 rounded-2xl border-black/[0.07] bg-white/90 px-2 py-1.5 shadow-[0_10px_30px_-14px_rgba(154,52,18,0.35)] backdrop-blur-md',
       className
     )}
   >
@@ -45,7 +52,16 @@ const NavDock = ({
       const Icon = link.icon;
       return (
         <Fragment key={link.route}>
-          {i > 0 && <span aria-hidden className={cn('w-px shrink-0 bg-black/[0.08]', compact ? 'h-5' : 'h-6')} />}
+          {i > 0 && (
+            <span
+              aria-hidden
+              className={cn(
+                'w-px shrink-0 transition-colors duration-300 ease-in-out',
+                scrolled && compact ? 'bg-black/[0.12]' : 'bg-black/[0.08]',
+                compact ? 'h-5' : 'h-6'
+              )}
+            />
+          )}
           <button
             onClick={() => onNavigate(link.route)}
             aria-current={active ? 'page' : undefined}
@@ -55,7 +71,9 @@ const NavDock = ({
               'relative flex items-center justify-center transition-colors',
               compact ? 'h-8 rounded-lg' : 'h-10 rounded-xl',
               // Active page: icon + label in the dark pill. Others: icon-only buttons.
-              active ? 'gap-2 px-4 text-white' : cn(compact ? 'w-10' : 'w-11', 'text-ink-soft hover:bg-ember/[0.07] hover:text-ink')
+              active
+                ? cn(compact ? 'gap-2.5 px-5 lg:px-6' : 'gap-2 px-4', 'text-white')
+                : cn(compact ? 'w-12 lg:w-14' : 'w-11', 'text-ink-soft hover:bg-ember/[0.07] hover:text-ink')
             )}
           >
             {active && (

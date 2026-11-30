@@ -32,6 +32,7 @@ const Home = () => {
   const { toast } = useToast();
 
   const [isCreating, setIsCreating] = useState(false);
+  const isSubmittingRef = useRef(false);
   const [showDropdown, setShowDropdown] = useState(false);
   const [dropdownClosing, setDropdownClosing] = useState(false);
   const [meetingMode, setMeetingMode] = useState<MeetingMode>(null);
@@ -92,7 +93,9 @@ const Home = () => {
   const previewLink = typeof window !== 'undefined' ? `${window.location.origin}/meeting/${previewId}` : '';
 
   const handleSubmit = async (bypassConflict = false) => {
-    if (!client || !user) return;
+    if (!client || !user || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+    let navigatingToRoom = false;
     try {
       setIsCreating(true);
 
@@ -186,33 +189,42 @@ const Home = () => {
       }
 
       // Sync manual meeting into Appwrite schedules database (members only:
-      // guests are never written to the database)
-      if (!isGuest) await fetch('/api/schedules', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          meetingId: call.id,
-          title: formTitle || (meetingMode === 'instant' ? 'Instant Meeting' : 'Scheduled Meeting'),
-          description: formDesc || '',
-          startsAt,
-          duration: formDuration,
-          meetingType: meetingMode === 'instant' ? 'instant' : meetingType
-        })
-      }).catch(err => console.error('[Error syncing manual schedule to Appwrite DB]:', err));
+      // guests are never written to the database). For instant meetings, fire
+      // with keepalive so navigating into the room isn't blocked by DB/SMTP latency.
+      const syncSchedule = () =>
+        fetch('/api/schedules', {
+          method: 'POST',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            meetingId: call.id,
+            title: formTitle || (meetingMode === 'instant' ? 'Instant Meeting' : 'Scheduled Meeting'),
+            description: formDesc || '',
+            startsAt,
+            duration: formDuration,
+            meetingType: meetingMode === 'instant' ? 'instant' : meetingType
+          })
+        }).catch(err => console.error('[Error syncing manual schedule to Appwrite DB]:', err));
 
       if (meetingMode === 'later') {
+        if (!isGuest) await syncSchedule();
         setMeetingMode(null);
         setStep(1);
         setMeetingLink(`${window.location.origin}/meeting/${call.id}`);
       } else {
+        if (!isGuest) void syncSchedule();
+        // Keep button locked while Next.js navigates into the meeting room so it cannot be double-clicked
+        navigatingToRoom = true;
         router.push(`/meeting/${call.id}`);
-        toast({ title: 'Meeting started' });
       }
     } catch (error) {
       console.error(error);
       toast({ title: 'Failed to create meeting' });
     } finally {
-      setIsCreating(false);
+      if (!navigatingToRoom) {
+        isSubmittingRef.current = false;
+        setIsCreating(false);
+      }
     }
   };
 
@@ -303,7 +315,7 @@ const Home = () => {
 
   return (
     <>
-      <div className="relative flex-1 overflow-y-auto overflow-x-hidden">
+      <div className="relative flex-1 overflow-y-auto overflow-x-hidden pt-[54px]">
         {/* Ember pixels on the border line only: a thin band at the top edge, part of
             the scrolling content so it leaves with the aurora */}
 
@@ -749,9 +761,10 @@ const Home = () => {
                 </button>
                 <button
                   onClick={() => handleSubmit(true)}
-                  className="bg-[#161618] hover:bg-[#3f3f46] text-white text-[14px] font-bold px-6 py-2.5 rounded-xl transition-all active:scale-[0.98] font-geist"
+                  disabled={isCreating}
+                  className="bg-[#161618] hover:bg-[#3f3f46] text-white text-[14px] font-bold px-6 py-2.5 rounded-full transition-all active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed font-geist"
                 >
-                  Continue
+                  {isCreating ? 'Creating...' : 'Continue'}
                 </button>
               </div>
             </div>
@@ -794,31 +807,41 @@ const Home = () => {
               setShowScheduledJoinModal(false);
               setScheduledMeetingInfo(null);
             }}
-            maxWidth="max-w-[420px]"
+            maxWidth="max-w-[440px]"
           >
             <div className="flex flex-col font-geist">
-              <h2 className="font-pixel text-[20px] font-normal text-ink leading-none mb-2.5">
-                Scheduled Meeting
+              <div className="mb-4 inline-flex w-fit items-center gap-2 rounded-full border border-[#f97316]/20 bg-[#fff4eb] px-3 py-1 font-mono text-[11px] font-medium text-ember-deep">
+                <Clock size={13} weight="bold" className="text-ember" />
+                <span>Scheduled Session</span>
+              </div>
+              <h2 className="m-0 mb-2 font-pixel text-[21px] font-normal leading-tight text-ink">
+                {scheduledMeetingInfo.title}
               </h2>
-              <p className="text-[14px] text-slate-500 leading-relaxed mb-6">
-                &ldquo;{scheduledMeetingInfo.title}&rdquo; is scheduled for {new Date(scheduledMeetingInfo.startsAt).toLocaleString('en-US', {
-                  weekday: 'short',
-                  month: 'short',
-                  day: 'numeric',
-                  year: 'numeric',
-                  hour: 'numeric',
-                  minute: '2-digit',
-                  hour12: true,
-                })}. Would you like to add it to your calendar?
+              <p className="mb-4 font-serif text-[15px] leading-relaxed text-ink-muted">
+                This meeting is scheduled for a future time. Add it to your calendar so you get notified when it starts.
               </p>
-              <div className="flex justify-end gap-3 pt-4 border-t border-[#E5E7EB]">
+              <div className="mb-6 inline-flex w-fit items-center gap-2 rounded-xl border border-[#f97316]/20 bg-[#fff7f0] px-3.5 py-2 font-mono text-[12px] text-ember-deep">
+                <Clock size={14} weight="bold" className="shrink-0 text-ember" />
+                <span>
+                  {new Date(scheduledMeetingInfo.startsAt).toLocaleString('en-US', {
+                    weekday: 'short',
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                    hour12: true,
+                  })}
+                </span>
+              </div>
+              <div className="flex justify-end gap-2.5 border-t border-black/[0.06] pt-4">
                 <button
                   type="button"
                   onClick={() => {
                     setShowScheduledJoinModal(false);
                     setScheduledMeetingInfo(null);
                   }}
-                  className="px-5 py-2.5 rounded-full text-[14px] font-semibold hover:bg-[#F9FAFB] transition-colors text-[#374151] border border-[#E5E7EB] hover:border-[#D1D5DB] shadow-sm bg-white"
+                  className="rounded-full border border-black/10 bg-white px-5 py-2.5 text-[13.5px] font-medium text-ink transition-colors hover:border-[#f97316]/35 hover:bg-[#fff7f0] hover:text-ember-deep"
                 >
                   Back
                 </button>
@@ -826,7 +849,7 @@ const Home = () => {
                   type="button"
                   onClick={handleAddToCalendar}
                   disabled={isJoining}
-                  className="bg-[#161618] hover:bg-[#3f3f46] text-white text-[14px] font-bold px-6 py-2.5 rounded-xl transition-all active:scale-[0.98] disabled:opacity-50 shadow-sm"
+                  className="rounded-full bg-ink px-6 py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition-all hover:bg-ink-soft active:scale-[0.98] disabled:opacity-50"
                 >
                   {isJoining ? 'Adding...' : 'Add to calendar'}
                 </button>
@@ -845,33 +868,54 @@ const Home = () => {
               setShowNotStartedModal(false);
               setNotStartedInfo(null);
             }}
-            maxWidth="max-w-[420px]"
+            maxWidth="max-w-[440px]"
           >
             <div className="flex flex-col font-geist">
-              <h2 className="font-pixel text-[20px] font-normal text-ink leading-none mb-2.5">
-                Meeting Not Started
+              <div className="mb-4 inline-flex w-fit items-center gap-2 rounded-full border border-[#f97316]/20 bg-[#fff4eb] px-3 py-1 font-mono text-[11px] font-medium text-ember-deep">
+                <Clock size={13} weight="bold" className="text-ember" />
+                <span>Not Started Yet</span>
+              </div>
+              <h2 className="m-0 mb-2 font-pixel text-[21px] font-normal leading-tight text-ink">
+                {notStartedInfo.title || 'Meeting not started'}
               </h2>
-              <p className="text-[14px] text-slate-500 leading-relaxed mb-6">
-                Your meeting has not started yet. It is scheduled for {new Date(notStartedInfo.startsAt).toLocaleString('en-US', {
-                  weekday: 'short',
-                  month: 'short',
-                  day: 'numeric',
-                  year: 'numeric',
-                  hour: 'numeric',
-                  minute: '2-digit',
-                  hour12: true,
-                })}.
+              <p className="mb-4 font-serif text-[15px] leading-relaxed text-ink-muted">
+                This meeting hasn&apos;t started yet. You can enter the lobby once the scheduled time arrives.
               </p>
-              <div className="flex justify-end gap-3 pt-4 border-t border-[#E5E7EB]">
+              <div className="mb-6 inline-flex w-fit items-center gap-2 rounded-xl border border-[#f97316]/20 bg-[#fff7f0] px-3.5 py-2 font-mono text-[12px] text-ember-deep">
+                <Clock size={14} weight="bold" className="shrink-0 text-ember" />
+                <span>
+                  {new Date(notStartedInfo.startsAt).toLocaleString('en-US', {
+                    weekday: 'short',
+                    month: 'short',
+                    day: 'numeric',
+                    year: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit',
+                    hour12: true,
+                  })}
+                </span>
+              </div>
+              <div className="flex justify-end gap-2.5 border-t border-black/[0.06] pt-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowNotStartedModal(false);
+                    setNotStartedInfo(null);
+                    router.push('/upcoming');
+                  }}
+                  className="rounded-full border border-black/10 bg-white px-5 py-2.5 text-[13.5px] font-medium text-ink transition-colors hover:border-[#f97316]/35 hover:bg-[#fff7f0] hover:text-ember-deep"
+                >
+                  View Schedule
+                </button>
                 <button
                   type="button"
                   onClick={() => {
                     setShowNotStartedModal(false);
                     setNotStartedInfo(null);
                   }}
-                  className="bg-[#161618] hover:bg-[#3f3f46] text-white text-[14px] font-bold px-6 py-2.5 rounded-xl transition-all active:scale-[0.98] shadow-sm"
+                  className="rounded-full bg-ink px-6 py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition-all hover:bg-ink-soft active:scale-[0.98]"
                 >
-                  Back to Home
+                  Got it
                 </button>
               </div>
             </div>

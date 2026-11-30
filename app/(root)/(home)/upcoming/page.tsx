@@ -197,8 +197,10 @@ function SchedulePageContent() {
     setMeetingMode('later');
   };
 
+  const isSubmittingRef = useRef(false);
   const handleSubmit = async (bypassConflict = false) => {
-    if (!client || !user) return;
+    if (!client || !user || isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
     try {
       setIsCreating(true);
 
@@ -286,6 +288,7 @@ function SchedulePageContent() {
       console.error(error);
       toast({ title: 'Failed to create meeting' });
     } finally {
+      isSubmittingRef.current = false;
       setIsCreating(false);
     }
   };
@@ -405,7 +408,7 @@ function SchedulePageContent() {
   const monthLabel = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric' }).format(weekStart);
 
   return (
-    <div className="flex flex-col h-full font-geist select-none bg-[#FCFBFB]">
+    <div className="flex flex-col h-full pt-[54px] font-geist select-none bg-[#FCFBFB]">
       <style>{`
         @keyframes rotate-dash {
           to {
@@ -802,15 +805,15 @@ function SchedulePageContent() {
 
               {/* Notice */}
               {isFuture ? (
-                <div className="p-2.5 rounded-xl border border-[rgba(62,39,35,0.15)] bg-[#3E2723]/[0.02] flex items-start gap-3">
-                  <div className="size-8 rounded-lg bg-[#3E2723]/5 flex items-center justify-center text-[#3E2723] shrink-0 border border-[rgba(62,39,35,0.1)]">
+                <div className="flex items-start gap-3 rounded-xl border border-[#f97316]/20 bg-[#fff7f0] p-3">
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-[#f97316]/20 bg-[#fff4eb] text-ember">
                     <Info size={16} weight="bold" />
                   </div>
                   <div className="flex-1">
-                     <p className="text-[13px] font-medium text-[#3E2723] mb-0.5">
+                    <p className="mb-0.5 font-mono text-[11.5px] font-semibold uppercase tracking-wide text-ember-deep">
                       Not started yet
                     </p>
-                    <p className="text-[12px] text-slate-500 font-normal leading-relaxed">
+                    <p className="font-serif text-[13.5px] leading-relaxed text-ink-muted">
                       This meeting is scheduled for {formatTime(startsAt)}. You will be able to enter once the host opens the lobby.
                     </p>
                   </div>

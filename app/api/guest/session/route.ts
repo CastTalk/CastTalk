@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { auth } from '@clerk/nextjs';
+import { checkRateLimit, getClientIp, rateLimitResponse } from '@/lib/rate-limit';
 import {
   GUEST_COOKIE,
   cleanGuestName,
@@ -20,6 +21,14 @@ export async function GET() {
 
 /** Start a guest session. The server picks the ID; the client only supplies a display name. */
 export async function POST(req: Request) {
+  const rl = checkRateLimit({
+    namespace: 'api:guest-session',
+    identifier: getClientIp(req),
+    limit: 10,
+    windowMs: 10 * 60_000,
+  });
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+
   const { userId } = auth();
   if (userId) {
     return NextResponse.json({ error: 'Already signed in' }, { status: 400 });

@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { auth, currentUser } from '@clerk/nextjs';
 import { randomBytes } from 'crypto';
 import { appwrite } from '@/lib/appwrite';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
+import { getOrFetch } from '@/lib/server-cache';
 
 // Never prerender at build time: every request needs the live session/DB.
 export const dynamic = 'force-dynamic';
@@ -9,9 +11,8 @@ export const dynamic = 'force-dynamic';
 /**
  * Mirrors the signed-in Clerk user into Appwrite Auth.
  *
- * Identity, email and name are read from the Clerk session on the server — the
- * request body is ignored — and the Appwrite user record is never returned,
- * because it contains the email and password-hash fields.
+ * Cached server-side for 10 min + rate-limited so page reloads and remounts
+ * don't fire redundant Appwrite Auth lookups.
  */
 export async function POST() {
   const { userId } = auth();
@@ -19,29 +20,42 @@ export async function POST() {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
+  const rl = checkRateLimit({
+    namespace: 'db:auth-sync',
+    identifier: userId,
+    limit: 10,
+    windowMs: 5 * 60_000,
+  });
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
+
   try {
-    try {
-      await appwrite.users.get(userId);
-      return NextResponse.json({ success: true, created: false });
-    } catch (e: any) {
-      // Appwrite throws a 404 error if the user ID does not exist in Auth
-      const isNotFound = e?.code === 404 || e?.status === 404;
-      if (!isNotFound) throw e;
-    }
+    const result = await getOrFetch(
+      `auth-sync:${userId}`,
+      10 * 60_000,
+      async () => {
+        try {
+          await appwrite.users.get(userId);
+          return { success: true, created: false };
+        } catch (e: any) {
+          const isNotFound = e?.code === 404 || e?.status === 404;
+          if (!isNotFound) throw e;
+        }
 
-    const clerkUser = await currentUser();
-    const email = clerkUser?.emailAddresses?.[0]?.emailAddress || undefined;
-    const name =
-      [clerkUser?.firstName, clerkUser?.lastName].filter(Boolean).join(' ') ||
-      clerkUser?.username ||
-      undefined;
+        const clerkUser = await currentUser();
+        const email = clerkUser?.emailAddresses?.[0]?.emailAddress || undefined;
+        const name =
+          [clerkUser?.firstName, clerkUser?.lastName].filter(Boolean).join(' ') ||
+          clerkUser?.username ||
+          undefined;
 
-    // Users authenticate through Clerk and never use this password, but Appwrite
-    // requires one when an email is set.
-    const unusedPassword = `${randomBytes(24).toString('base64url')}A1!`;
+        const unusedPassword = `${randomBytes(24).toString('base64url')}A1!`;
+        await appwrite.users.create(userId, email, undefined, unusedPassword, name);
+        return { success: true, created: true };
+      },
+      { tier: 'memory' }
+    );
 
-    await appwrite.users.create(userId, email, undefined, unusedPassword, name);
-    return NextResponse.json({ success: true, created: true });
+    return NextResponse.json(result);
   } catch (error: any) {
     console.error('[Appwrite Auth Sync] Failed:', error?.message || error);
     return NextResponse.json(

@@ -22,7 +22,7 @@ import {
   CaretUp, CaretDown, Microphone, MicrophoneSlash, VideoCamera, VideoCameraSlash,
   ClosedCaptioning, ArrowSquareUp, HandPalm, DotsThreeVertical,
   Info, Copy, ChatCircle, Sparkle, ShieldWarning, DotsThree,
-  MagnifyingGlass, UserPlus, Crown, ShieldCheck, PushPin, X, UserCircle
+  MagnifyingGlass, UserPlus, Crown, ShieldCheck, PushPin, X, UserCircle, Check
 } from '@/components/icons';
 import {
   DropdownMenu,
@@ -36,11 +36,22 @@ import { useToast } from '@/components/ui/use-toast';
 import AcceptCall from '@/components/AcceptCall';
 
 import Loader from './Loader';
+import CastAIMascot from './CastAIMascot';
 import { cn } from '@/lib/utils';
 import { Ripple } from './ui/ripple';
-import { useTranscription } from '@/hooks/useTranscription';
-import GoogleMeetTranscriptsSidebar, { TranscriptItem } from './GoogleMeetTranscriptsSidebar';
-import GoogleMeetCastAISidebar from './GoogleMeetCastAISidebar';
+import dynamic from 'next/dynamic';
+import { useTranscription, STT_MAX_CONCURRENT_SLOTS, type SttSlotState } from '@/hooks/useTranscription';
+import type { TranscriptItem } from './GoogleMeetTranscriptsSidebar';
+import type { MeetingAIChatThread } from './GoogleMeetCastAISidebar';
+
+const GoogleMeetTranscriptsSidebar = dynamic(
+  () => import('./GoogleMeetTranscriptsSidebar'),
+  { ssr: false }
+);
+const GoogleMeetCastAISidebar = dynamic(
+  () => import('./GoogleMeetCastAISidebar'),
+  { ssr: false }
+);
 import {
   Drawer,
   DrawerContent,
@@ -247,10 +258,10 @@ const RaisedHandTileBadge = ({ name }: { name: string }) => {
       animate={{ y: 0, opacity: 1, scale: 1 }}
       exit={{ y: 24, opacity: 0, scale: 0.8 }}
       transition={{ type: 'spring', stiffness: 350, damping: 26 }}
-      className="absolute bottom-3 left-3 z-30 flex items-center bg-[#6fd98b] text-[#04210c] rounded-full shadow-lg overflow-hidden h-8 px-2.5 select-none pointer-events-none"
+      className="absolute bottom-3 left-3 z-30 flex items-center bg-[#f97316] text-white rounded-full shadow-lg overflow-hidden h-8 px-2.5 select-none pointer-events-none"
     >
       <div className="flex items-center justify-center shrink-0">
-        <HandPalm size={18} weight="fill" className="text-[#04210c]" />
+        <HandPalm size={18} weight="fill" className="text-white" />
       </div>
       <AnimatePresence>
         {isExpanded && (
@@ -259,7 +270,7 @@ const RaisedHandTileBadge = ({ name }: { name: string }) => {
             animate={{ width: 'auto', opacity: 1, marginLeft: 6 }}
             exit={{ width: 0, opacity: 0, marginLeft: 0 }}
             transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-            className="text-xs font-semibold whitespace-nowrap overflow-hidden pr-1 text-[#04210c]"
+            className="text-xs font-semibold whitespace-nowrap overflow-hidden pr-1 text-white"
           >
             {name}
           </motion.span>
@@ -269,7 +280,7 @@ const RaisedHandTileBadge = ({ name }: { name: string }) => {
   );
 };
 
-const TILE_TRANSITION = { duration: 0.22, ease: [0.16, 1, 0.3, 1] as const };
+const TILE_TRANSITION = { duration: 0.32, ease: [0.16, 1, 0.3, 1] as const };
 
 type CallTileProps = {
   participant: any;
@@ -291,44 +302,47 @@ type CallTileProps = {
  * patches. The comparator only looks at what the tile actually draws.
  */
 const CallTile = React.memo(
-  ({ participant: p, showVideo, isSpotlight, isHandUp, name, className, compact }: CallTileProps) => (
-    <motion.div
-      layout="position"
-      initial={{ scale: 0.95, opacity: 0 }}
-      animate={{ scale: 1, opacity: 1 }}
-      exit={{ scale: 0.95, opacity: 0 }}
-      transition={TILE_TRANSITION}
-      className={cn(className, isHandUp && 'hand-raised-active')}
-    >
-      {showVideo ? (
-        <ParticipantView
-          participant={p}
-          VideoPlaceholder={CustomVideoFallback as any}
-          ParticipantViewUI={null}
-          muteAudio
-          className="w-full h-full"
-        />
-      ) : (
-        <CustomVideoFallback participant={p} />
-      )}
-      {isSpotlight && (
-        <div
-          className={cn(
-            'absolute z-30 flex items-center bg-purple-600/90 text-white rounded-full font-bold shadow-md backdrop-blur-sm border border-purple-400/30 select-none pointer-events-none',
-            compact ? 'top-2.5 left-2.5 gap-1 px-2 py-0.5 text-[10px]' : 'top-3 left-3 gap-1.5 px-2.5 py-1 text-[11px]'
-          )}
-        >
-          <Sparkle size={compact ? 11 : 12} weight="fill" className="text-amber-300" />
-          <span>Spotlight</span>
-        </div>
-      )}
-      {!isHandUp && (
-        <div className="absolute bottom-3 left-3 z-20 text-white font-semibold text-xs tracking-tight pointer-events-none select-none drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
-          {name}
-        </div>
-      )}
-      <AnimatePresence>{isHandUp && <RaisedHandTileBadge name={name} />}</AnimatePresence>
-    </motion.div>
+  React.forwardRef<HTMLDivElement, CallTileProps>(
+    ({ participant: p, showVideo, isSpotlight, isHandUp, name, className, compact }, ref) => (
+      <motion.div
+        ref={ref}
+        layout="position"
+        initial={{ scale: 0.96, opacity: 0 }}
+        animate={{ scale: 1, opacity: 1 }}
+        exit={{ scale: 0.96, opacity: 0 }}
+        transition={TILE_TRANSITION}
+        className={cn(className, isHandUp && 'hand-raised-active')}
+      >
+        {showVideo ? (
+          <ParticipantView
+            participant={p}
+            VideoPlaceholder={CustomVideoFallback as any}
+            ParticipantViewUI={null}
+            muteAudio
+            className="w-full h-full"
+          />
+        ) : (
+          <CustomVideoFallback participant={p} />
+        )}
+        {isSpotlight && (
+          <div
+            className={cn(
+              'absolute z-30 flex items-center bg-[#f97316]/90 text-white rounded-full font-mono shadow-md backdrop-blur-sm border border-[#fdba74]/40 select-none pointer-events-none',
+              compact ? 'top-2 left-2 gap-1 px-2 py-0.5 text-[10px]' : 'top-3 left-3 gap-1.5 px-2.5 py-1 text-[11px]'
+            )}
+          >
+            <Sparkle size={compact ? 11 : 12} weight="fill" className="text-[#fde68a]" />
+            <span>Spotlight</span>
+          </div>
+        )}
+        {!isHandUp && (
+          <div className="absolute bottom-2.5 left-2.5 z-20 max-w-[82%] truncate rounded-lg bg-black/50 px-2.5 py-1 text-[11px] sm:text-xs font-medium text-white backdrop-blur-sm pointer-events-none select-none">
+            {name}
+          </div>
+        )}
+        <AnimatePresence>{isHandUp && <RaisedHandTileBadge name={name} />}</AnimatePresence>
+      </motion.div>
+    )
   ),
   (prev, next) =>
     prev.showVideo === next.showVideo &&
@@ -359,6 +373,8 @@ const GoogleMeetPeopleSidebar = ({
   pinnedSessionId,
   setPinnedSessionId,
   isHost,
+  onRemoveParticipant,
+  inDrawer = false,
 }: { 
   onClose: () => void; 
   participants: any[]; 
@@ -371,6 +387,8 @@ const GoogleMeetPeopleSidebar = ({
   pinnedSessionId: string | null;
   setPinnedSessionId: React.Dispatch<React.SetStateAction<string | null>>;
   isHost?: boolean;
+  onRemoveParticipant: (participant: any, displayName: string) => Promise<void>;
+  inDrawer?: boolean;
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isContributorsOpen, setIsContributorsOpen] = useState(true);
@@ -410,7 +428,6 @@ const GoogleMeetPeopleSidebar = ({
         } else {
           await call.sendCustomEvent({ type: 'unmute-all-users' });
         }
-        toast({ title: nextState ? "Muted all participants (Spotlight exempted)" : "Unmuted all participants" });
       } catch (e) {
         console.error(e);
         toast({ title: "Action failed" });
@@ -438,67 +455,85 @@ const GoogleMeetPeopleSidebar = ({
   };
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#202124] text-white p-5 select-none overflow-hidden font-sans rounded-2xl border border-[#3c4043] shadow-2xl">
+    <div
+      className={cn(
+        'flex h-full w-full flex-col overflow-hidden text-white select-none',
+        inDrawer
+          ? 'bg-transparent'
+          : 'rounded-2xl border border-white/[0.08] bg-[#161618] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.75)]'
+      )}
+    >
       {/* Header */}
-      <div className="flex items-center justify-between mb-5">
-        <h2 className="font-pixel text-xl font-normal text-white">People</h2>
-        <button 
-          onClick={onClose} 
-          className="p-1.5 rounded-full hover:bg-white/10 text-slate-300 hover:text-white transition-colors cursor-pointer"
+      <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
+        <div className="flex items-center gap-2.5">
+          <h2 className="m-0 font-pixel text-[17px] font-normal leading-none tracking-tight text-white">Participants</h2>
+          <span className="inline-flex items-center justify-center rounded-md bg-white/[0.07] px-2 py-1 font-mono text-[11px] leading-none text-white/70">
+            {participants.length}
+          </span>
+        </div>
+        <button
+          onClick={onClose}
+          className="flex size-8 items-center justify-center rounded-lg text-white/55 transition-colors hover:bg-white/[0.07] hover:text-white cursor-pointer"
+          title="Close participants"
         >
-          <X size={20} />
+          <X size={16} weight="bold" />
         </button>
       </div>
 
-      {/* Action Button: Mute All (Visible exclusively to Host) */}
-      {canMuteAll && (
-        <div className="mb-5">
-          <button 
-            onClick={handleMuteAll}
-            className={cn(
-              "w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-full text-xs font-semibold transition-all shadow-sm cursor-pointer",
-              isAllMuted 
-                ? "bg-[#ea4335] hover:bg-[#d93025] text-white" 
-                : "bg-[#9a3412] hover:bg-[#7c2d12] text-[#fde68a]"
-            )}
-          >
-            <MicrophoneSlash size={18} weight="bold" />
-            <span>{isAllMuted ? 'Unmute all' : 'Mute all (Except Spotlight)'}</span>
-          </button>
-        </div>
-      )}
-
-      {/* Search Input */}
-      <div className="relative flex items-center bg-[#1e1f21] border border-[#5f6368] focus-within:border-[#fdba74] rounded-xl px-3.5 py-2.5 mb-5 transition-colors">
-        <MagnifyingGlass size={18} className="text-[#9aa0a6] mr-2.5 shrink-0" />
-        <input 
-          type="text" 
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search for people"
-          className="bg-transparent text-sm text-white placeholder-[#9aa0a6] outline-none w-full"
-        />
-      </div>
-
-      {/* Section Sub-header */}
-      <div className="text-[11px] font-bold tracking-wider text-[#9aa0a6] uppercase mb-2 px-1">
-        In the meeting
-      </div>
-
-      {/* Contributors Accordion Card */}
-      <div className="flex-1 overflow-y-auto pr-1 no-scrollbar flex flex-col gap-2">
-        <div className="border border-[#3c4043] bg-[#28292c]/50 rounded-2xl overflow-hidden">
-          {/* Card Title Header */}
-          <div 
-            onClick={() => setIsContributorsOpen(!isContributorsOpen)}
-            className="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-white/5 transition-colors border-b border-[#3c4043]/40"
-          >
-            <div className="flex items-center gap-2">
-              <span className="font-semibold text-sm text-white">Contributors</span>
-              <span className="text-xs text-slate-400 font-medium">{filteredParticipants.length}</span>
-            </div>
-            {isContributorsOpen ? <CaretUp size={16} className="text-slate-400" /> : <CaretDown size={16} className="text-slate-400" />}
+      <div className="flex min-h-0 flex-1 flex-col p-4">
+        {/* Action Button: Mute All (Visible exclusively to Host) */}
+        {canMuteAll && (
+          <div className="mb-3.5">
+            <button
+              onClick={handleMuteAll}
+              className={cn(
+                'flex w-full items-center justify-center gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium transition-all duration-200 cursor-pointer',
+                isAllMuted
+                  ? 'border-red-500/40 bg-[#ea4335] text-white hover:bg-[#d93025]'
+                  : 'border-[#f97316]/30 bg-[#f97316]/15 text-[#fdba74] hover:bg-[#f97316]/25'
+              )}
+            >
+              <MicrophoneSlash size={16} weight="bold" />
+              <span>{isAllMuted ? 'Unmute all' : 'Mute all (Except Spotlight)'}</span>
+            </button>
           </div>
+        )}
+
+        {/* Search Input */}
+        <div className="relative mb-4 flex items-center rounded-xl border border-white/10 bg-[#1c1b1e] px-3 py-2 transition-colors focus-within:border-[#f97316]/50">
+          <MagnifyingGlass size={15} className="mr-2 shrink-0 text-white/40" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search people..."
+            className="w-full bg-transparent text-[13px] text-white placeholder:text-white/35 outline-none"
+          />
+        </div>
+
+        {/* Section Sub-header */}
+        <div className="mb-2 px-1 font-mono text-[10px] uppercase tracking-wider text-white/40">
+          In the meeting
+        </div>
+
+        {/* Contributors Accordion Card */}
+        <div className="no-scrollbar flex flex-1 flex-col gap-2 overflow-y-auto pr-0.5">
+          <div className="overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.02]">
+            {/* Card Title Header */}
+            <div
+              onClick={() => setIsContributorsOpen(!isContributorsOpen)}
+              className="flex cursor-pointer items-center justify-between border-b border-white/[0.06] px-4 py-2.5 transition-colors hover:bg-white/[0.04]"
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-[13px] font-medium text-white/90">Contributors</span>
+                <span className="font-mono text-[11px] text-white/45">{filteredParticipants.length}</span>
+              </div>
+              {isContributorsOpen ? (
+                <CaretUp size={15} className="text-white/45" />
+              ) : (
+                <CaretDown size={15} className="text-white/45" />
+              )}
+            </div>
 
           {/* Participant List */}
           {isContributorsOpen && (
@@ -605,16 +640,9 @@ const GoogleMeetPeopleSidebar = ({
                           {/* Moderator & Host Kick Option */}
                           {canRemoveParticipants && !p.isLocalParticipant && (
                             <>
-                              <DropdownMenuSeparator className="bg-[#3c4043]/50 my-1" />
-                              <DropdownMenuItem 
-                                onClick={async () => {
-                                  try {
-                                    await call?.removeMembers([p.userId]);
-                                    toast({ title: `${displayName} was removed` });
-                                  } catch (e) {
-                                    toast({ title: `Could not remove ${displayName}`, variant: 'destructive' });
-                                  }
-                                }}
+                              <DropdownMenuSeparator className="bg-white/10 my-1" />
+                              <DropdownMenuItem
+                                onClick={() => void onRemoveParticipant(p, displayName)}
                                 className="flex items-center gap-2 cursor-pointer rounded-lg px-3 py-2 text-xs hover:bg-red-500/10 text-red-400"
                               >
                                 <span className="font-semibold">Remove from meeting</span>
@@ -629,6 +657,7 @@ const GoogleMeetPeopleSidebar = ({
               })}
             </div>
           )}
+        </div>
         </div>
       </div>
     </div>
@@ -648,6 +677,10 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   const isTranscriptsOpen = activeSidebar === 'transcripts';
   const isCastAIOpen = activeSidebar === 'ai';
   const [meetingTranscripts, setMeetingTranscripts] = useState<TranscriptItem[]>([]);
+  // Meeting-scoped CastAI chat threads: persists across closing/reopening CastAI in THIS call,
+  // and resets automatically if call.id changes (never leaks between meetings).
+  const [aiChatThreads, setAiChatThreads] = useState<MeetingAIChatThread[]>([]);
+  const [activeAIChatId, setActiveAIChatId] = useState<string | null>(null);
   const [remoteInterimText, setRemoteInterimText] = useState('');
   const [remoteInterimSpeaker, setRemoteInterimSpeaker] = useState('');
   const [userRoles, setUserRoles] = useState<Record<string, string>>({});
@@ -656,8 +689,45 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
     userRolesRef.current = userRoles;
   }, [userRoles]);
   const [pinnedSessionId, setPinnedSessionId] = useState<string | null>(null);
+  // Ghost-session pruning: tracks sessionIds that explicitly left, were kicked, or
+  // disappeared from Stream's authoritative REST state while stuck in local WS state.
+  const [dismissedSessions, setDismissedSessions] = useState<Set<string>>(() => new Set());
+  const missingPollsRef = useRef<Map<string, number>>(new Map());
+  const [isPollingSync, setIsPollingSync] = useState(false);
+
+  const dismissSession = useCallback((sessionId?: string) => {
+    if (!sessionId) return;
+    setDismissedSessions((prev) => {
+      if (prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      next.add(sessionId);
+      return next;
+    });
+  }, []);
   const [isAllMuted, setIsAllMuted] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
+
+  // Blur any focused dropdown trigger/item before opening the mobile Vaul Drawer so
+  // aria-hidden="true" on <main> never conflicts with a still-focused descendant.
+  const openingDrawerFromMenuRef = useRef(false);
+  const toggleSidebarSafely = useCallback(
+    (target: 'people' | 'transcripts' | 'ai') => {
+      if (isMobile) {
+        openingDrawerFromMenuRef.current = true;
+      }
+      if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      if (isMobile) {
+        window.setTimeout(() => {
+          setActiveSidebar((prev) => (prev === target ? null : target));
+        }, 0);
+      } else {
+        setActiveSidebar((prev) => (prev === target ? null : target));
+      }
+    },
+    [isMobile]
+  );
 
   useEffect(() => {
     const handleResize = () => setIsMobile(window.innerWidth < 768);
@@ -686,6 +756,51 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   const [raisedHandsMap, setRaisedHandsMap] = useState<Record<string, { name: string; timestamp: number }>>({});
   const { toast } = useToast();
   const hasLeftRef = useRef(false);
+
+  const handleRemoveParticipant = useCallback(
+    async (p: any, displayName: string) => {
+      if (!call || !p) return;
+      const targetUserId = p.userId;
+      const targetSessionId = p.sessionId;
+
+      // 1. Tell the live participant to leave immediately (works for guests too,
+      //    who are not call members so removeMembers() fails for them).
+      call
+        .sendCustomEvent({
+          type: 'force-remove',
+          targetUserId,
+          targetSessionId,
+        })
+        .catch(() => {});
+
+      // 2. Ask Stream's backend to kick/block if possible (ignore 404/non-member errors
+      //    for already-departed ghost guests).
+      try {
+        if (typeof (call as any).blockUser === 'function' && targetUserId) {
+          await (call as any).blockUser(targetUserId);
+        } else if (typeof (call as any).removeMembers === 'function' && targetUserId) {
+          await (call as any).removeMembers([targetUserId]);
+        }
+      } catch {
+        // Guest may already have disconnected or isn't a permanent call member —
+        // fall through to prune their ghost tile cleanly.
+      }
+
+      // 3. Broadcast ghost prune so every participant clears the tile right away
+      call
+        .sendCustomEvent({
+          type: 'prune-ghost',
+          sessionId: targetSessionId,
+          userId: targetUserId,
+        })
+        .catch(() => {});
+
+      dismissSession(targetSessionId);
+      if (pinnedSessionId === targetSessionId) setPinnedSessionId(null);
+      toast({ title: `${displayName} was removed from the meeting` });
+    },
+    [call, dismissSession, pinnedSessionId, toast]
+  );
 
   // Latest participant list for the long-lived custom event listener
   const participantsRef = useRef(participants);
@@ -766,16 +881,114 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
     [call, currentUserId, displayName, user?.imageUrl, localParticipant?.image]
   );
 
-  // — Speechmatics real-time transcription (Taglish) —
-  const { 
-    interimText, 
+  // ── Room-Wide FIFO Speaker Slot Queue (maximizes Speechmatics 2-slot free tier for 6-10+ users) ──
+  // Tracks which peers hold an active STT slot or are waiting in queue over Stream custom events.
+  // Zero DB/Redis calls; stale leases expire after 11s; active speakers fast-release after 2.2s
+  // of silence whenever another participant is queued, handing off in <100ms with buffered audio.
+  const STT_SLOT_LEASE_MS = 11_000;
+  const sttRemoteActiveRef = useRef<Map<string, number>>(new Map());
+  const sttRemoteQueueRef = useRef<Map<string, { queuedAt: number; lastSeen: number }>>(new Map());
+  const mySttSlotStateRef = useRef<SttSlotState>('idle');
+  const mySttQueuedAtRef = useRef<number>(0);
+  const notifySttSlotAvailableRef = useRef<() => void>(() => {});
+
+  const pruneStaleSttPeers = useCallback(() => {
+    const now = Date.now();
+    let freed = false;
+    sttRemoteActiveRef.current.forEach((lastSeen, uid) => {
+      if (now - lastSeen > STT_SLOT_LEASE_MS) {
+        sttRemoteActiveRef.current.delete(uid);
+        freed = true;
+      }
+    });
+    sttRemoteQueueRef.current.forEach((entry, uid) => {
+      if (now - entry.lastSeen > STT_SLOT_LEASE_MS) {
+        sttRemoteQueueRef.current.delete(uid);
+        freed = true;
+      }
+    });
+    return freed;
+  }, []);
+
+  const canOpenSttSlot = useCallback(() => {
+    pruneStaleSttPeers();
+    const activeCount = sttRemoteActiveRef.current.size;
+    if (activeCount >= STT_MAX_CONCURRENT_SLOTS) return false;
+    const myTs = mySttQueuedAtRef.current || Date.now();
+    let ahead = 0;
+    sttRemoteQueueRef.current.forEach((info, uid) => {
+      if (info.queuedAt < myTs || (info.queuedAt === myTs && uid < currentUserId)) {
+        ahead += 1;
+      }
+    });
+    return activeCount + ahead < STT_MAX_CONCURRENT_SLOTS;
+  }, [currentUserId, pruneStaleSttPeers]);
+
+  const hasQueuedSttPeers = useCallback(() => {
+    pruneStaleSttPeers();
+    return sttRemoteQueueRef.current.size > 0;
+  }, [pruneStaleSttPeers]);
+
+  const broadcastSttSlotState = useCallback(
+    (nextState: SttSlotState) => {
+      mySttSlotStateRef.current = nextState;
+      if (nextState === 'queued') {
+        if (!mySttQueuedAtRef.current) mySttQueuedAtRef.current = Date.now();
+      } else {
+        mySttQueuedAtRef.current = 0;
+      }
+      call
+        ?.sendCustomEvent({
+          type: 'stt-slot-state',
+          userId: currentUserId,
+          state: nextState,
+          queuedAt: mySttQueuedAtRef.current,
+        })
+        .catch(() => {});
+    },
+    [call, currentUserId]
+  );
+
+  // — Real-time transcription (Taglish: Speechmatics / Soniox switchable + FIFO slot queue) —
+  const {
+    interimText,
     connectionStatus: transcriptionStatus,
-    error: transcriptionError, 
-    start: startTranscription, 
-    stop: stopTranscription 
+    slotState: sttSlotState,
+    error: transcriptionError,
+    start: startTranscription,
+    stop: stopTranscription,
+    notifySlotAvailable,
   } = useTranscription({
     onTranscript: handleTranscriptSegment,
+    canOpenSlot: canOpenSttSlot,
+    hasQueuedPeers: hasQueuedSttPeers,
+    onSlotStateChange: broadcastSttSlotState,
   });
+
+  useEffect(() => {
+    notifySttSlotAvailableRef.current = notifySlotAvailable;
+  }, [notifySlotAvailable]);
+
+  // Keep active/queued leases fresh every 4s & expire stale remote leases cleanly
+  useEffect(() => {
+    if (!call) return;
+    const timer = window.setInterval(() => {
+      if (mySttSlotStateRef.current !== 'idle') {
+        call
+          .sendCustomEvent({
+            type: 'stt-slot-state',
+            userId: currentUserId,
+            state: mySttSlotStateRef.current,
+            queuedAt: mySttQueuedAtRef.current,
+          })
+          .catch(() => {});
+      }
+      if (pruneStaleSttPeers()) {
+        notifySttSlotAvailableRef.current();
+      }
+    }, 4_000);
+    return () => window.clearInterval(timer);
+  }, [call, currentUserId, pruneStaleSttPeers]);
 
   const toggleTranscriptsSidebar = useCallback(() => {
     setActiveSidebar((prev) => {
@@ -906,13 +1119,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   }, [transcriptionError, captionsOnInMeeting, toast]);
 
   const toggleCc = () => {
-    const next = !isCcActive;
-    setIsCcActive(next);
-    // Confirm the new state — on phones the button is small and easy to misread
-    toast({
-      title: next ? 'Captions on' : 'Captions off',
-      description: next ? "Everyone's speech will appear in Transcripts." : undefined,
-    });
+    setIsCcActive((prev) => !prev);
   };
 
   // Sync userRoles from call state once available
@@ -1065,19 +1272,12 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
         const myEffectiveRole = userRolesRef.current[currentUserId] || (isHost ? 'Meeting host' : 'Participant');
         const isImmune = isHost || myEffectiveRole === 'Meeting host' || myEffectiveRole === 'Spotlight';
 
-        if (isImmune) {
-          toast({ 
-            title: "Microphone Active (Spotlight / Host)", 
-            description: "You are immune to Mute All as the presenter/host." 
-          });
-        } else {
+        if (!isImmune) {
           call.microphone.disable().catch(() => {});
           setIsAllMuted(true);
-          toast({ title: "The host muted everyone (Spotlight presenter active)" });
         }
       } else if (event?.custom?.type === 'unmute-all-users') {
         setIsAllMuted(false);
-        toast({ title: "Microphone restrictions cleared by host" });
       } else if (event?.custom?.type === 'hand-raise') {
         const { isRaised, userId, name } = event.custom;
         if (!userId) return;
@@ -1097,12 +1297,6 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
       } else if (event?.custom?.type === 'captions-demand') {
         const { userId, name, on } = event.custom || {};
         if (!userId || userId === currentUserId) return;
-        if (on && !remoteCaptionDemandRef.current[userId] && !isCcActiveRef.current) {
-          toast({
-            title: `${name || 'A participant'} turned on captions`,
-            description: 'What you say while your mic is on will be transcribed.',
-          });
-        }
         setRemoteCaptionDemand((prev) => {
           if (!on) {
             if (!prev[userId]) return prev;
@@ -1112,9 +1306,70 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
           }
           return { ...prev, [userId]: { name: name || 'Participant', lastSeen: Date.now() } };
         });
+      } else if (event?.custom?.type === 'stt-slot-state') {
+        const { userId: peerId, state, queuedAt } = event.custom || {};
+        if (!peerId || peerId === currentUserId) return;
+        const now = Date.now();
+        if (state === 'active') {
+          sttRemoteActiveRef.current.set(peerId, now);
+          sttRemoteQueueRef.current.delete(peerId);
+        } else if (state === 'queued') {
+          sttRemoteActiveRef.current.delete(peerId);
+          const existing = sttRemoteQueueRef.current.get(peerId);
+          sttRemoteQueueRef.current.set(peerId, {
+            queuedAt: Number(queuedAt) || existing?.queuedAt || now,
+            lastSeen: now,
+          });
+        } else {
+          // Peer released its slot or left queue -> wake next queued speaker immediately!
+          sttRemoteActiveRef.current.delete(peerId);
+          sttRemoteQueueRef.current.delete(peerId);
+          notifySttSlotAvailableRef.current();
+        }
       } else if (event?.custom?.type === 'captions-demand-query') {
         if (isCcActiveRef.current) {
           sendCaptionDemandRef.current(true);
+        }
+        // Also share our active/queued slot state with newly joined peers
+        if (mySttSlotStateRef.current !== 'idle') {
+          call
+            .sendCustomEvent({
+              type: 'stt-slot-state',
+              userId: currentUserId,
+              state: mySttSlotStateRef.current,
+              queuedAt: mySttQueuedAtRef.current,
+            })
+            .catch(() => {});
+        }
+      } else if (event?.custom?.type === 'participant-leaving') {
+        const { sessionId, userId: leavingUserId } = event.custom || {};
+        if (sessionId) dismissSession(sessionId);
+        if (leavingUserId) {
+          sttRemoteActiveRef.current.delete(leavingUserId);
+          sttRemoteQueueRef.current.delete(leavingUserId);
+          notifySttSlotAvailableRef.current();
+        }
+      } else if (event?.custom?.type === 'prune-ghost') {
+        const { sessionId } = event.custom || {};
+        if (sessionId) dismissSession(sessionId);
+      } else if (event?.custom?.type === 'force-remove') {
+        const { targetUserId, targetSessionId } = event.custom || {};
+        const currentLocalId = localParticipant?.userId || user?.id;
+        if (
+          (targetUserId && targetUserId === currentLocalId) ||
+          (targetSessionId && targetSessionId === localParticipant?.sessionId)
+        ) {
+          hasLeftRef.current = true;
+          call.leave().catch(() => {});
+          toast({ title: 'You were removed from the meeting by the host' });
+          router.push('/');
+        } else {
+          if (targetSessionId) dismissSession(targetSessionId);
+          if (targetUserId) {
+            sttRemoteActiveRef.current.delete(targetUserId);
+            sttRemoteQueueRef.current.delete(targetUserId);
+            notifySttSlotAvailableRef.current();
+          }
         }
       } else if (event?.custom?.type === 'live-caption') {
         const { userId, speaker, text, timestamp, isPartial } = event.custom || {};
@@ -1225,6 +1480,16 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
     };
   }, []);
 
+  // Reset meeting-scoped CastAI chat threads whenever entering a different call room
+  const prevCallIdRef = useRef<string | undefined>(call?.id);
+  useEffect(() => {
+    if (call?.id && prevCallIdRef.current && prevCallIdRef.current !== call.id) {
+      setAiChatThreads([]);
+      setActiveAIChatId(null);
+    }
+    prevCallIdRef.current = call?.id;
+  }, [call?.id]);
+
   // Cancel any pending leaves when this call is actively rendered
   useEffect(() => {
     if (call?.id && pendingLeaves.has(call.id)) {
@@ -1251,13 +1516,149 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   // frozen tile — and a refresh shows the same person twice. call.leave() closes the
   // SFU socket synchronously, so it completes even while the page is unloading.
   // (pagehide, not visibilitychange: switching apps on a phone must not end the call.)
+  const meetingStartedAtRef = useRef<string>(new Date().toISOString());
+  const meetingTranscriptsRef = useRef<TranscriptItem[]>([]);
+  const syncedTranscriptCountRef = useRef(0);
+  const memoryFinalizedRef = useRef(false);
+  const memorySyncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    meetingTranscriptsRef.current = meetingTranscripts;
+  }, [meetingTranscripts]);
+
+  const buildMemoryPayload = useCallback(
+    (action: 'chunk' | 'finalize') => {
+      if (!call?.id) return null;
+      const all = meetingTranscriptsRef.current;
+      const startIdx = syncedTranscriptCountRef.current;
+      const unsent = all.slice(startIdx).map((t) => ({
+        id: t.id,
+        speaker: t.speaker,
+        text: t.text,
+        timestamp: t.timestamp,
+      }));
+      const customMeta = (call.state?.custom || {}) as Record<string, any>;
+      const title =
+        (typeof customMeta.title === 'string' && customMeta.title.trim()) ||
+        (typeof customMeta.description === 'string' && customMeta.description.trim()) ||
+        call.id;
+      const participantNames = Array.from(
+        new Set([
+          displayName,
+          ...participantsRef.current.map((p) => p.name || '').filter(Boolean),
+          ...all.map((t) => t.speaker).filter(Boolean),
+        ])
+      ).slice(0, 50);
+      const participantIds = Array.from(
+        new Set([
+          user?.id || '',
+          ...participantsRef.current.map((p) => p.userId || '').filter(Boolean),
+        ])
+      ).filter((id) => Boolean(id) && !id.startsWith('guest_'));
+
+      return {
+        payload: {
+          action,
+          meetingId: call.id,
+          title,
+          startedAt: meetingStartedAtRef.current,
+          participants: participantNames,
+          participantIds,
+          utterances: unsent,
+        },
+        nextSyncedCount: all.length,
+        hasTranscripts: all.length > 0,
+      };
+    },
+    [call, displayName, user?.id]
+  );
+
+  // Periodic live chunk sync strictly to Upstash Redis (ZERO Appwrite DB writes while live):
+  // Fires when >= 8 new final utterances accumulate or every 35s if unsent utterances exist.
+  const syncLiveChunkToRedis = useCallback(async () => {
+    if (memorySyncInFlightRef.current || memoryFinalizedRef.current) return;
+    const built = buildMemoryPayload('chunk');
+    if (!built || built.payload.utterances.length === 0) return;
+
+    memorySyncInFlightRef.current = true;
+    try {
+      const res = await fetch('/api/meeting/memory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(built.payload),
+      });
+      if (res.ok) {
+        syncedTranscriptCountRef.current = built.nextSyncedCount;
+      }
+    } catch {
+      // Non-fatal: unsent utterances stay buffered for the next chunk or finalize
+    } finally {
+      memorySyncInFlightRef.current = false;
+    }
+  }, [buildMemoryPayload]);
+
+  // Trigger chunk flush when 12+ new final utterances have accumulated
+  useEffect(() => {
+    const unsentCount = meetingTranscripts.length - syncedTranscriptCountRef.current;
+    if (unsentCount >= 12) {
+      void syncLiveChunkToRedis();
+    }
+  }, [meetingTranscripts.length, syncLiveChunkToRedis]);
+
+  // Steady 60s heartbeat flush for active discussions (< 12 utterances in window)
+  // Conserves Upstash Free Tier commands while keeping live CastAI context fresh.
+  useEffect(() => {
+    if (!call?.id) return;
+    const timer = window.setInterval(() => {
+      void syncLiveChunkToRedis();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [call?.id, syncLiveChunkToRedis]);
+
+  const flushFinalizeMemory = useCallback(
+    (useBeacon = false) => {
+      if (memoryFinalizedRef.current) return;
+      const built = buildMemoryPayload('finalize');
+      if (!built || !built.hasTranscripts) return;
+      memoryFinalizedRef.current = true;
+      syncedTranscriptCountRef.current = built.nextSyncedCount;
+
+      const body = JSON.stringify(built.payload);
+      if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        try {
+          const blob = new Blob([body], { type: 'application/json' });
+          navigator.sendBeacon('/api/meeting/memory', blob);
+          return;
+        } catch {
+          // Fall through to keepalive fetch
+        }
+      }
+      void fetch('/api/meeting/memory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true,
+      }).catch(() => {});
+    },
+    [buildMemoryPayload]
+  );
+
   useEffect(() => {
     if (!call) return;
     const handlePageHide = () => {
+      flushFinalizeMemory(true);
       if (hasLeftRef.current) return;
       const state = call.state.callingState;
       if (state === CallingState.LEFT || state === CallingState.IDLE) return;
       hasLeftRef.current = true;
+      // Notify peers immediately so our tile disappears without waiting for SFU timeout
+      call
+        .sendCustomEvent({
+          type: 'participant-leaving',
+          userId: localParticipant?.userId || user?.id,
+          sessionId: localParticipant?.sessionId,
+        })
+        .catch(() => {});
       call.leave().catch(() => {});
     };
     // If the browser restores this page from its back/forward cache, the call was
@@ -1271,7 +1672,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('pageshow', handlePageShow);
     };
-  }, [call]);
+  }, [call, flushFinalizeMemory, localParticipant?.sessionId, localParticipant?.userId, user?.id]);
 
   // for more detail about types of CallingState see: https://getstream.io/video/docs/react/ui-cookbook/ringing-call/#incoming-call-panel
   const callingState = useCallCallingState();
@@ -1304,6 +1705,60 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
 
     return () => clearTimeout(timer);
   }, [callingState, call, lobbyMicOn, lobbyCameraOn]);
+
+  // Hybrid WS + REST Polling Sync:
+  // Stream delivers real-time participant updates over WebSocket, but if a mobile guest
+  // drops off without closing cleanly or a WS event is missed, their tile can linger
+  // as a ghost. Polling call.get() over HTTP REST (every 15s normally, every 5s when
+  // WS is reconnecting/offline) keeps the participant list & call state authoritative.
+  useEffect(() => {
+    if (!call || callingState === CallingState.LEFT || callingState === CallingState.IDLE) return;
+    const wsDegraded =
+      callingState === CallingState.RECONNECTING ||
+      callingState === CallingState.MIGRATING ||
+      callingState === CallingState.OFFLINE;
+    setIsPollingSync(wsDegraded);
+    const intervalMs = wsDegraded ? 5000 : 15000;
+
+    let cancelled = false;
+    const pollCallState = async () => {
+      if (cancelled || document.hidden) return;
+      try {
+        const res: any = await call.get();
+        if (cancelled) return;
+        const serverParticipants: any[] = res?.call?.session?.participants || [];
+        if (serverParticipants.length > 0) {
+          const activeServerUserIds = new Set(
+            serverParticipants.map((sp: any) => sp?.user?.id || sp?.user_id).filter(Boolean)
+          );
+          const localList = participantsRef.current;
+          for (const p of localList) {
+            if (p.isLocalParticipant) continue;
+            const key = p.sessionId;
+            if (!key) continue;
+            // If server says this user is no longer in the live session, count misses
+            if (p.userId && !activeServerUserIds.has(p.userId)) {
+              const misses = (missingPollsRef.current.get(key) || 0) + 1;
+              missingPollsRef.current.set(key, misses);
+              if (misses >= 2) {
+                dismissSession(key);
+              }
+            } else {
+              missingPollsRef.current.delete(key);
+            }
+          }
+        }
+      } catch {
+        // Network unreachable during poll — will retry on next tick
+      }
+    };
+
+    const id = window.setInterval(pollCallState, intervalMs);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [call, callingState, dismissSession]);
 
   // Once joined, a network blip puts the call into reconnecting/migrating/offline while
   // Stream recovers on its own. Keep the call on screen with a banner instead of
@@ -1374,7 +1829,17 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   const hangup = async () => {
     if (!call) return;
     hasLeftRef.current = true;
+    // Flush final consolidated meeting memory from Redis -> Appwrite DB once on call exit
+    flushFinalizeMemory(false);
     try {
+      // Broadcast immediate departure so guests/members vanish cleanly on peers' screens
+      await call
+        .sendCustomEvent({
+          type: 'participant-leaving',
+          userId: localParticipant?.userId || user?.id,
+          sessionId: localParticipant?.sessionId,
+        })
+        .catch(() => {});
       await call.leave();
       router.push('/');
       toast({ title: 'Left meeting room' });
@@ -1385,13 +1850,11 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   };
 
   const smoothTransition = {
-    duration: 0.22,
+    duration: 0.32,
     ease: [0.16, 1, 0.3, 1] as const,
   };
 
-  // One tile per person. A refresh or a dropped connection can leave an old session
-  // of the same user in the call until the SFU times it out; show only the newest
-  // (always our own local session for ourselves). Audio still plays for every session.
+  // One tile per person, filtering out departed/pruned ghost sessions.
   const joinedAtMs = (p: (typeof participants)[number]) => {
     const t: any = p.joinedAt;
     return t ? Number(t.seconds ?? 0) * 1000 + Math.floor(Number(t.nanos ?? 0) / 1e6) : 0;
@@ -1399,6 +1862,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   const tileParticipants = (() => {
     const newestByUser = new Map<string, (typeof participants)[number]>();
     for (const p of participants) {
+      if (!p.isLocalParticipant && dismissedSessions.has(p.sessionId)) continue;
       const key = p.userId || p.sessionId;
       const existing = newestByUser.get(key);
       if (
@@ -1408,7 +1872,11 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
         newestByUser.set(key, p);
       }
     }
-    return participants.filter((p) => newestByUser.get(p.userId || p.sessionId) === p);
+    return participants.filter(
+      (p) =>
+        (p.isLocalParticipant || !dismissedSessions.has(p.sessionId)) &&
+        newestByUser.get(p.userId || p.sessionId) === p
+    );
   })();
 
   // Cap how many tiles play live video. Every rendered video is a separate stream
@@ -1451,55 +1919,141 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
 
     if ((hasOngoingScreenShare || isScreenSharing || pinnedParticipant) && activeMainParticipant) {
       const presenterName = getParticipantHandName(activeMainParticipant);
-      const sideCount = tileParticipants.length;
-
-      const tileSideClass = "w-full aspect-video max-h-[220px] rounded-2xl overflow-hidden relative bg-[#202124] border border-white/5 shadow-md shrink-0";
+      const others = tileParticipants.filter(
+        (p) => p.sessionId !== activeMainParticipant.sessionId && p.userId !== activeMainParticipant.userId
+      );
 
       return (
-        <div className="w-full h-full flex gap-4 p-4 min-h-0 bg-transparent relative z-10 justify-center">
-          {/* Left side: Widescreen screen share or pinned video presentation */}
-          <motion.div 
+        <div className="relative z-10 flex h-full w-full min-h-0 flex-col lg:flex-row items-stretch gap-2.5 sm:gap-3 bg-transparent">
+          {/* Main widescreen presentation / pinned stage */}
+          <motion.div
             layout="position"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={smoothTransition}
-            className="flex-[2.6] max-w-[70%] max-h-[calc(100dvh-140px)] sm:max-h-[calc(100dvh-160px)] my-auto flex items-center justify-center relative bg-transparent h-full"
+            className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-white/[0.08] bg-[#161618]"
           >
-            <ParticipantView 
-              participant={activeMainParticipant} 
-              trackType={screenShareParticipant ? "screenShareTrack" : "videoTrack"}
+            <ParticipantView
+              participant={activeMainParticipant}
+              trackType={screenShareParticipant ? 'screenShareTrack' : 'videoTrack'}
               VideoPlaceholder={CustomVideoFallback as any}
               ParticipantViewUI={null}
               muteAudio
-              className="w-full h-full str-video__video-fit-contain"
+              className="h-full w-full str-video__video-fit-contain"
             />
 
-            {/* Google Meet Presenting / Pinned Badge */}
+            {/* Presenting / Pinned Badge */}
             <motion.div
-              initial={{ y: 20, opacity: 0, scale: 0.9 }}
+              initial={{ y: 12, opacity: 0, scale: 0.94 }}
               animate={{ y: 0, opacity: 1, scale: 1 }}
-              transition={{ type: 'spring', stiffness: 350, damping: 25 }}
-              className="absolute bottom-4 left-4 z-30 flex items-center gap-2.5 bg-[#202124]/90 backdrop-blur-md border border-white/10 text-white px-3.5 py-2 rounded-full text-xs font-semibold shadow-xl select-none"
+              transition={smoothTransition}
+              className="absolute bottom-3 left-3 z-30 flex items-center gap-2 rounded-full border border-white/10 bg-[#161618]/90 px-3 py-1.5 text-xs font-medium text-white shadow-xl backdrop-blur-md select-none"
             >
-              <div className="size-6 rounded-full bg-[#fdba74]/20 text-[#fdba74] flex items-center justify-center shrink-0">
+              <div className="flex size-5 shrink-0 items-center justify-center rounded-full bg-[#f97316]/20 text-[#fdba74]">
                 {screenShareParticipant ? (
-                  <Monitor size={15} weight="bold" />
+                  <Monitor size={13} weight="bold" />
                 ) : (
-                  <PushPin size={15} weight="bold" />
+                  <PushPin size={13} weight="bold" />
                 )}
               </div>
-              <span className="text-white text-xs font-medium tracking-tight">
+              <span className="text-xs tracking-tight text-white/95">
                 {screenShareParticipant ? `${presenterName} is presenting` : `${presenterName} is pinned`}
               </span>
             </motion.div>
-
           </motion.div>
 
-          {/* Right side: Vertical grid of participants */}
-          <div className="flex-[1] max-w-[27%] min-w-[220px] max-h-[calc(100dvh-140px)] sm:max-h-[calc(100dvh-160px)] my-auto flex flex-col gap-3 shrink-0 overflow-y-auto pr-1 no-scrollbar">
-            <AnimatePresence mode="popLayout">
-              {tileParticipants.filter(p => p.sessionId !== activeMainParticipant.sessionId && p.userId !== activeMainParticipant.userId).map((p) => (
+          {/* Participant filmstrip: horizontal row on mobile/tablet, vertical column on desktop */}
+          {others.length > 0 && (
+            <div className="no-scrollbar flex shrink-0 flex-row lg:flex-col gap-2 overflow-x-auto lg:overflow-x-hidden lg:overflow-y-auto h-[108px] sm:h-[124px] lg:h-full lg:w-[220px] xl:w-[248px]">
+              <AnimatePresence mode="popLayout">
+                {others.map((p) => (
+                  <CallTile
+                    key={p.sessionId}
+                    participant={p}
+                    showVideo={showsVideo(p)}
+                    isSpotlight={userRoles[p.userId] === 'Spotlight'}
+                    isHandUp={isHandUpForParticipant(p)}
+                    name={getParticipantHandName(p)}
+                    className="relative h-full lg:h-auto lg:w-full aspect-video shrink-0 overflow-hidden rounded-xl border border-white/[0.08] bg-[#1a1a1d] shadow-lg"
+                    compact
+                  />
+                ))}
+              </AnimatePresence>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // 1:1 Google Meet viewport-fitted responsive grid — zero scrolling on phones & desktops.
+    const count = tileParticipants.length;
+    const sidebarOpenDesktop = Boolean(activeSidebar) && !isMobile;
+
+    const gridLayoutClass = (() => {
+      if (count <= 1) return 'grid-cols-1 grid-rows-1 max-w-[1040px]';
+      if (count === 2) {
+        return sidebarOpenDesktop
+          ? 'grid-cols-1 grid-rows-2 xl:grid-cols-2 xl:grid-rows-1'
+          : 'grid-cols-1 grid-rows-2 md:grid-cols-2 md:grid-rows-1';
+      }
+      if (count === 3) {
+        // Mobile: 2x2 with 3rd tile spanning bottom row — all 3 visible with zero scroll!
+        return sidebarOpenDesktop
+          ? 'grid-cols-2 grid-rows-2'
+          : 'grid-cols-2 grid-rows-2 md:grid-cols-3 md:grid-rows-1';
+      }
+      if (count === 4) return 'grid-cols-2 grid-rows-2';
+      if (count <= 6) {
+        return sidebarOpenDesktop
+          ? 'grid-cols-2 grid-rows-3'
+          : 'grid-cols-2 grid-rows-3 md:grid-cols-3 md:grid-rows-2';
+      }
+      return 'grid-cols-2 sm:grid-cols-3 auto-rows-fr';
+    })();
+
+    const tileStyle =
+      'relative overflow-hidden rounded-2xl border border-white/[0.07] bg-[#1a1a1d] shadow-[0_12px_36px_-18px_rgba(0,0,0,0.8)] transition-[border-color,box-shadow] duration-300';
+
+    // Single participant: keep a balanced centered frame instead of stretching
+    // across the full vertical height of a phone screen.
+    if (count <= 1) {
+      const solo = tileParticipants[0];
+      return (
+        <div className="relative z-10 flex h-full w-full min-h-0 items-center justify-center bg-transparent">
+          {solo && (
+            <CallTile
+              key={solo.sessionId}
+              participant={solo}
+              showVideo={showsVideo(solo)}
+              isSpotlight={userRoles[solo.userId] === 'Spotlight'}
+              isHandUp={isHandUpForParticipant(solo)}
+              name={getParticipantHandName(solo)}
+              className={cn(
+                tileStyle,
+                'w-full max-w-[1000px] aspect-[4/3] sm:aspect-video max-h-full'
+              )}
+            />
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div className="relative z-10 flex h-full w-full min-h-0 items-center justify-center bg-transparent">
+        <div className={cn('grid h-full w-full min-h-0 gap-2 sm:gap-3 mx-auto', gridLayoutClass)}>
+          <AnimatePresence mode="popLayout">
+            {tileParticipants.map((p, index) => {
+              // When 3 people are in a 2x2 grid (mobile or sidebar-open desktop),
+              // center the 3rd tile across the bottom row just like Google Meet mobile.
+              const spanBottomForThree =
+                count === 3 && index === 2
+                  ? sidebarOpenDesktop
+                    ? 'col-span-2'
+                    : 'col-span-2 md:col-span-1'
+                  : '';
+
+              return (
                 <CallTile
                   key={p.sessionId}
                   participant={p}
@@ -1507,49 +2061,11 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
                   isSpotlight={userRoles[p.userId] === 'Spotlight'}
                   isHandUp={isHandUpForParticipant(p)}
                   name={getParticipantHandName(p)}
-                  className={tileSideClass}
-                  compact
+                  className={cn(tileStyle, 'h-full w-full min-h-0', spanBottomForThree)}
+                  compact={count >= 5}
                 />
-              ))}
-            </AnimatePresence>
-          </div>
-        </div>
-      );
-    }
-
-    const tileStyle = "rounded-2xl overflow-hidden relative bg-[#202124] border border-white/5 shadow-2xl shrink-0 transition-all";
-    let tileClass = "";
-
-    const count = tileParticipants.length;
-    if (count === 1) {
-      tileClass = activeSidebar && !isMobile
-        ? "w-full sm:w-[96%] md:w-[92%] lg:w-[88%] max-w-[960px] max-h-[calc(100dvh-140px)] aspect-video mr-0 sm:mr-1 ml-auto" 
-        : "w-full sm:w-[88%] md:w-[62%] h-[48dvh] sm:h-auto aspect-[4/3] sm:aspect-video max-w-[840px] max-h-[calc(100dvh-140px)] mx-auto";
-    } else if (count === 2) {
-      tileClass = activeSidebar && !isMobile
-        ? "w-full sm:w-[96%] md:w-[49%] aspect-[4/3] sm:aspect-video max-w-[620px] max-h-[calc(100dvh-140px)]"
-        : "w-[48%] sm:w-[48%] md:w-[45%] max-h-[36dvh] sm:h-auto aspect-[4/3] sm:aspect-video max-w-[620px] max-h-[calc(100dvh-140px)]";
-    } else if (count === 4) {
-      tileClass = "w-[48%] md:w-[45%] aspect-[4/3] sm:aspect-video max-w-[620px] max-h-[calc(100dvh-140px)]";
-    } else {
-      tileClass = "w-full sm:w-[48%] md:w-[30%] aspect-[4/3] sm:aspect-video max-w-[420px] max-h-[calc(100dvh-140px)]";
-    }
-
-    return (
-      <div className={cn("w-full h-full flex items-center justify-center bg-transparent relative z-10", activeSidebar && !isMobile ? "p-1 sm:p-2 pr-0 sm:pr-1" : "p-2 sm:p-4")}>
-        <div className={cn("flex flex-wrap items-center justify-center w-full max-h-[calc(100dvh-140px)] overflow-y-auto no-scrollbar", activeSidebar && !isMobile ? "gap-2 sm:gap-2.5" : "gap-2.5 sm:gap-4")}>
-          <AnimatePresence mode="popLayout">
-            {tileParticipants.map((p) => (
-              <CallTile
-                key={p.sessionId}
-                participant={p}
-                showVideo={showsVideo(p)}
-                isSpotlight={userRoles[p.userId] === 'Spotlight'}
-                isHandUp={isHandUpForParticipant(p)}
-                name={getParticipantHandName(p)}
-                className={cn(tileStyle, tileClass)}
-              />
-            ))}
+              );
+            })}
           </AnimatePresence>
         </div>
       </div>
@@ -1585,9 +2101,13 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
             </>
           ) : (
             <>
-              <span className="size-2 shrink-0 animate-pulse rounded-full bg-amber-400" />
+              <span className="size-2 shrink-0 animate-pulse rounded-full bg-[#f97316]" />
               <span>
-                {callingState === CallingState.OFFLINE ? "You're offline — waiting for network…" : 'Reconnecting…'}
+                {callingState === CallingState.OFFLINE
+                  ? "You're offline — waiting for network…"
+                  : isPollingSync
+                    ? 'Reconnecting · Syncing call via polling…'
+                    : 'Reconnecting…'}
               </span>
             </>
           )}
@@ -1727,230 +2247,341 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
       `}</style>
 
 
-      {/* Top Left: Meeting Time & ID Info */}
-      <div className="absolute top-3 left-3 sm:top-6 sm:left-6 z-20 flex items-center gap-2 sm:gap-3 text-white font-medium text-xs sm:text-sm select-none">
-        <span>{timeStr}</span>
-        <span className="w-[1px] h-3.5 bg-[#3c4043]" />
-        <span className="hidden sm:inline font-normal tracking-wide lowercase text-slate-300">{call?.id}</span>
-        <span className="sm:hidden font-normal tracking-wide lowercase text-slate-300 max-w-[80px] truncate">{call?.id}</span>
-        <Info size={16} className="text-slate-400 hover:text-white cursor-pointer ml-0.5 shrink-0" onClick={async () => {
-          const url = typeof window !== 'undefined' ? `${window.location.origin}/meeting/${call?.id}` : '';
-          await navigator.clipboard.writeText(url);
-          toast({ title: 'Joining info copied!' });
-        }} />
-      </div>
-
-      {/* Top Right: User avatar, count, sparkle — always fixed to top-right corner */}
-      <div className="absolute top-3 sm:top-6 right-3 sm:right-6 z-20 flex items-center gap-2 sm:gap-3">
-
-
-
-        {/* Admission Request Compact Pill (To the left of participants button) */}
-        <AnimatePresence>
-          {isHost && waitingQueue
-            .filter((u) => u.userId !== user?.id)
-            .filter(
-              (u) => !participants.some((p) => p.userId === u.userId || (p.name && p.name === u.userName))
-            )
-            .filter(
-              (u, index, self) =>
-                self.findIndex(
-                  (item) => item.userId === u.userId || (item.userName && item.userName === u.userName)
-                ) === index
-            )
-            .map((user) => (
-            <motion.div
-              key={user.userId || user.userName}
-              initial={{ scale: 0.85, opacity: 0, x: -20 }}
-              animate={{ scale: 1, opacity: 1, x: 0 }}
-              exit={{ scale: 0.85, opacity: 0, x: -20 }}
-              transition={{ type: 'spring', stiffness: 350, damping: 25 }}
-              className="bg-[#202124] border border-[#3c4043] shadow-lg rounded-xl px-2.5 py-1 flex items-center gap-2.5 text-white h-10 select-none shrink-0"
-            >
-              <div className="flex items-center gap-2">
-                {user.userImage ? (
-                  <img src={user.userImage} alt={user.userName} className="size-6 rounded-full object-cover shrink-0" />
-                ) : (
-                  <div className="size-6 rounded-full bg-[#155724] text-white flex items-center justify-center font-bold text-xs shrink-0">
-                    {user.userName[0]?.toUpperCase() || 'U'}
-                  </div>
-                )}
-                <div className="flex flex-col leading-tight max-w-[100px] sm:max-w-[130px]">
-                  <span className="font-semibold text-xs truncate text-white">{user.userName}</span>
-                  <span className="text-[10px] text-slate-400 truncate -mt-0.5">wants to join</span>
-                </div>
-              </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  onClick={() => handleDenyUser(user.userId)}
-                  className="px-2.5 py-1 text-xs font-medium text-[#fdba74] hover:bg-[#fdba74]/10 rounded-lg transition-colors"
-                >
-                  Deny
-                </button>
-                <button
-                  onClick={() => handleAdmitUser(user.userId)}
-                  className="px-3 py-1 text-xs font-semibold bg-[#fdba74] text-[#202124] hover:bg-[#fed7aa] rounded-lg transition-colors shadow-sm"
-                >
-                  Admit
-                </button>
-              </div>
-            </motion.div>
-          ))}
-        </AnimatePresence>
-
-        {/* Host/Participant Overlapping Square Avatar Stack */}
-        <button 
-          onClick={() => setActiveSidebar((prev) => prev === 'people' ? null : 'people')}
-          className={cn(
-            "flex items-center gap-1.5 p-1 rounded-xl transition-all bg-[#3c4043] hover:bg-[#4a4f54] border border-transparent shadow-md select-none cursor-pointer",
-            showParticipants && "bg-[#fdba74]/20 border-[#fdba74]/40"
-          )}
-          title="View participants"
-        >
-          <div className="flex items-center -space-x-2.5 overflow-hidden pl-0.5">
-            {tileParticipants.slice(0, 4).map((p, index) => {
-              const displayName = p.name || 'Participant';
-              const imageUrl = p.image;
-              const initial = displayName[0]?.toUpperCase() || 'U';
-
-              return (
-                <div
-                  key={p.sessionId || p.userId || index}
-                  className="relative size-7 rounded-lg overflow-hidden border-2 border-[#202124] bg-[#155724] text-white flex items-center justify-center font-bold text-[11px] shrink-0 shadow-sm"
-                  style={{ zIndex: 10 - index }}
-                >
-                  {imageUrl ? (
-                    <img
-                      src={imageUrl}
-                      alt={displayName}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <span>{initial}</span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          <span className="text-xs font-bold text-white px-1.5">
-            {tileParticipants.length || 1}
+      {/* 1. Dedicated Top Header Bar — never overlaps video tiles or sidebars */}
+      <header className="relative z-20 flex h-14 shrink-0 items-center justify-between px-3 sm:px-5 select-none">
+        {/* Top Left: Clean minimal header — meeting code on mobile, wordmark + clock + code on desktop */}
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          <span className="hidden sm:inline font-pixel text-[16px] leading-none pt-[2px] tracking-[-0.01em] text-white select-none">
+            CastTalk
           </span>
-        </button>
-
-        {/* Sparkle icon (CastAI Assistant) */}
-        <button 
-          onClick={() => setActiveSidebar((prev) => prev === 'ai' ? null : 'ai')}
-          className={cn(
-            "h-10 w-10 rounded-xl transition-all flex items-center justify-center border shadow-md cursor-pointer",
-            isCastAIOpen 
-              ? "bg-[#fdba74]/20 text-[#fdba74] border-[#fdba74]/40" 
-              : "bg-[#3c4043] hover:bg-[#4a4f54] text-white border-transparent"
-          )}
-          title={isCastAIOpen ? "Close CastAI Assistant" : "Open CastAI Assistant"}
-        >
-          <Sparkle size={18} weight={isCastAIOpen ? "fill" : "bold"} />
-        </button>
-      </div>
-
-      <div className={cn(
-        "relative flex-1 min-h-0 max-h-[calc(100dvh-68px)] sm:max-h-[calc(100dvh-80px)] flex items-center justify-center pt-12 sm:pt-14 pb-16 sm:pb-20 z-10 bg-transparent w-full transition-all duration-300 overflow-hidden",
-        activeSidebar && !isMobile ? "px-2 sm:px-3 md:px-4" : "px-2 sm:px-6 md:px-8"
-      )}>
-        <div className={cn(
-          "flex flex-row w-full h-full min-h-0 items-center justify-center mx-auto rounded-lg overflow-hidden bg-transparent",
-          activeSidebar && !isMobile ? "gap-2 sm:gap-2.5" : "gap-3 sm:gap-4"
-        )}>
-          {/* Main call video area that flex-resizes and shifts smoothly to the left on desktop */}
-          <div className="flex-1 h-full min-w-0 flex items-center justify-center transition-all duration-300">
-            {CallLayout()}
-          </div>
-
-          {/* Desktop Sidebar Area: In the SAME div without higher z-index overlay */}
-          <AnimatePresence>
-            {!isMobile && activeSidebar === 'transcripts' && (
-              <motion.div
-                key="sidebar-transcripts"
-                initial={{ width: 0, opacity: 0 }}
-                animate={{ width: 380, opacity: 1 }}
-                exit={{ width: 0, opacity: 0 }}
-                transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-                className="hidden md:flex h-full shrink-0 overflow-hidden flex-col py-1"
-              >
-                <div className="w-[360px] sm:w-[380px] h-full">
-                  <GoogleMeetTranscriptsSidebar 
-                    onClose={() => setActiveSidebar(null)}
-                    isListening={captionsOnInMeeting}
-                    isMicMuted={isMicMuted}
-                    onStart={handleStartTranscriptionFromSidebar}
-                    onStop={handleStopTranscriptionFromSidebar}
-                    transcripts={meetingTranscripts}
-                    interimText={interimText || remoteInterimText}
-                    activeSpeakerName={interimText ? displayName : remoteInterimSpeaker}
-                    localSpeakerName={displayName}
-                    onOpenCastAI={() => setActiveSidebar('ai')}
-                  />
-                </div>
-              </motion.div>
-            )}
-
-            {!isMobile && activeSidebar === 'ai' && (
-              <motion.div
-                key="sidebar-castai"
-                initial={{ width: 0, opacity: 0 }}
-                animate={{ width: 380, opacity: 1 }}
-                exit={{ width: 0, opacity: 0 }}
-                transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-                className="hidden md:flex h-full shrink-0 overflow-hidden flex-col py-1"
-              >
-                <div className="w-[360px] sm:w-[380px] h-full">
-                  <GoogleMeetCastAISidebar 
-                    onClose={() => setActiveSidebar(null)}
-                    transcripts={meetingTranscripts}
-                    userName={displayName}
-                    onOpenTranscripts={() => setActiveSidebar('transcripts')}
-                  />
-                </div>
-              </motion.div>
-            )}
-
-            {!isMobile && activeSidebar === 'people' && (
-              <motion.div
-                key="sidebar-people"
-                initial={{ width: 0, opacity: 0 }}
-                animate={{ width: 380, opacity: 1 }}
-                exit={{ width: 0, opacity: 0 }}
-                transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-                className="hidden md:flex h-full shrink-0 overflow-hidden flex-col py-1"
-              >
-                <div className="w-[360px] sm:w-[380px] h-full">
-                  <GoogleMeetPeopleSidebar 
-                    onClose={() => setActiveSidebar(null)}
-                    participants={participants}
-                    userRoles={userRoles}
-                    setUserRoles={setUserRoles}
-                    call={call}
-                    toast={toast}
-                    isAllMuted={isAllMuted}
-                    setIsAllMuted={setIsAllMuted}
-                    pinnedSessionId={pinnedSessionId}
-                    setPinnedSessionId={setPinnedSessionId}
-                    isHost={isHost}
-                  />
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+          <span className="hidden sm:inline-block h-3.5 w-px bg-white/15" />
+          <span className="hidden sm:inline font-mono text-xs text-white/65">{timeStr}</span>
+          <button
+            type="button"
+            onClick={async () => {
+              const url = typeof window !== 'undefined' ? `${window.location.origin}/meeting/${call?.id}` : '';
+              await navigator.clipboard.writeText(url);
+              toast({ title: 'Joining info copied!' });
+            }}
+            className="flex items-center gap-1.5 rounded-lg border border-white/[0.07] bg-white/[0.04] px-2.5 py-1 font-mono text-xs text-white/80 transition-colors hover:border-[#f97316]/35 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+            title="Copy meeting link"
+          >
+            <span className="max-w-[130px] sm:max-w-none truncate lowercase">{call?.id}</span>
+            <Copy size={13} className="shrink-0 text-white/50" />
+          </button>
         </div>
+
+        {/* Top Right: Admission queue + CastAI quick toggle */}
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+          {/* Admission Queue — single inline dark-ember pill, or compact popover queue when 2+ waiting */}
+          {(() => {
+            if (!isHost) return null;
+            const pendingWaiting = waitingQueue
+              .filter((u) => u.userId !== user?.id)
+              .filter(
+                (u) => !tileParticipants.some((p) => p.userId === u.userId || (p.name && p.name === u.userName))
+              )
+              .filter(
+                (u, index, self) =>
+                  self.findIndex(
+                    (item) => item.userId === u.userId || (item.userName && item.userName === u.userName)
+                  ) === index
+              );
+
+            if (pendingWaiting.length === 0) return null;
+
+            return (
+              <AnimatePresence mode="wait">
+                {pendingWaiting.length === 1 ? (
+                  (() => {
+                    const waitingUser = pendingWaiting[0];
+                    return (
+                      <motion.div
+                        key={waitingUser.userId || waitingUser.userName}
+                        initial={{ scale: 0.94, opacity: 0, y: -4 }}
+                        animate={{ scale: 1, opacity: 1, y: 0 }}
+                        exit={{ scale: 0.94, opacity: 0, y: -4 }}
+                        transition={smoothTransition}
+                        className="flex h-9 shrink-0 items-center gap-2 rounded-xl border border-white/[0.08] bg-[#1c1b1e]/95 pl-2 pr-1.5 text-white shadow-[0_12px_32px_-12px_rgba(0,0,0,0.85)] backdrop-blur-md select-none"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="relative shrink-0">
+                            {waitingUser.userImage ? (
+                              <img
+                                src={waitingUser.userImage}
+                                alt={waitingUser.userName}
+                                className="size-6 rounded-[7px] object-cover ring-1 ring-white/10"
+                              />
+                            ) : (
+                              <div className="flex size-6 items-center justify-center rounded-[7px] border border-[#f97316]/30 bg-[#f97316]/12 font-pixel text-[11px] leading-none text-[#fdba74]">
+                                {waitingUser.userName[0]?.toUpperCase() || 'U'}
+                              </div>
+                            )}
+                            <span className="absolute -right-0.5 -top-0.5 size-2 rounded-full bg-[#f97316] ring-2 ring-[#1c1b1e]" />
+                          </div>
+                          <div className="flex max-w-[84px] sm:max-w-[132px] flex-col leading-tight">
+                            <span className="truncate text-[12px] font-medium text-white/95">
+                              {waitingUser.userName}
+                            </span>
+                            <span className="hidden sm:block truncate font-mono text-[9.5px] text-white/45">
+                              wants to join
+                            </span>
+                          </div>
+                        </div>
+
+                        <span className="h-4 w-px shrink-0 bg-white/[0.08]" />
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleDenyUser(waitingUser.userId)}
+                            title="Deny entry"
+                            className="flex h-[26px] items-center justify-center gap-1 rounded-[7px] px-1.5 sm:px-2 font-mono text-[11px] text-white/55 transition-colors hover:bg-white/[0.07] hover:text-red-300 cursor-pointer"
+                          >
+                            <X size={12} className="sm:hidden" />
+                            <span className="hidden sm:inline">Deny</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAdmitUser(waitingUser.userId)}
+                            title={`Admit ${waitingUser.userName}`}
+                            className="flex h-[26px] items-center justify-center gap-1 rounded-[7px] border border-[#f97316]/45 bg-[#f97316]/15 px-2 sm:px-2.5 font-pixel text-[11px] leading-none text-[#fdba74] transition-all hover:border-[#f97316]/75 hover:bg-[#f97316]/25 hover:text-white active:scale-[0.97] cursor-pointer"
+                          >
+                            <Check size={12} />
+                            <span className="pt-[1px]">Admit</span>
+                          </button>
+                        </div>
+                      </motion.div>
+                    );
+                  })()
+                ) : (
+                  <motion.div
+                    key="waiting-queue-multi"
+                    initial={{ scale: 0.94, opacity: 0, y: -4 }}
+                    animate={{ scale: 1, opacity: 1, y: 0 }}
+                    exit={{ scale: 0.94, opacity: 0, y: -4 }}
+                    transition={smoothTransition}
+                    className="flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-[#f97316]/30 bg-[#1c1b1e]/95 pl-2.5 pr-1.5 text-white shadow-[0_12px_32px_-12px_rgba(0,0,0,0.85)] backdrop-blur-md select-none"
+                  >
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          className="flex h-7 items-center gap-2 rounded-[7px] pr-1 text-left transition-colors hover:text-white cursor-pointer"
+                          title="Review waiting room requests"
+                        >
+                          <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-[#f97316] shadow-[0_0_8px_rgba(249,115,22,0.9)]" />
+                          <span className="font-pixel text-[12px] leading-none pt-[1px] text-white/95">
+                            {pendingWaiting.length} waiting
+                          </span>
+                          <CaretDown size={12} className="text-white/50" />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="end"
+                        sideOffset={8}
+                        className="z-50 w-[300px] sm:w-[324px] rounded-2xl border border-white/[0.08] bg-[#161618]/98 p-2 text-white shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)] backdrop-blur-xl"
+                      >
+                        <div className="flex items-center justify-between border-b border-white/[0.07] px-2.5 pb-2 pt-1">
+                          <div className="flex items-center gap-2">
+                            <span className="size-1.5 rounded-full bg-[#f97316] shadow-[0_0_8px_rgba(249,115,22,0.85)]" />
+                            <span className="font-pixel text-[13px] text-white">Waiting Room</span>
+                            <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-white/60">
+                              {pendingWaiting.length}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleAdmitAll}
+                            className="flex h-6 items-center gap-1 rounded-[7px] border border-[#f97316]/40 bg-[#f97316]/15 px-2 font-pixel text-[10px] leading-none text-[#fdba74] transition-all hover:border-[#f97316]/75 hover:bg-[#f97316]/25 hover:text-white cursor-pointer"
+                          >
+                            <Check size={11} />
+                            <span className="pt-[1px]">Admit all</span>
+                          </button>
+                        </div>
+
+                        <div className="mt-1.5 flex max-h-[240px] flex-col gap-1 overflow-y-auto pr-0.5">
+                          {pendingWaiting.map((waitingUser) => (
+                            <div
+                              key={waitingUser.userId || waitingUser.userName}
+                              className="flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-white/[0.04]"
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                {waitingUser.userImage ? (
+                                  <img
+                                    src={waitingUser.userImage}
+                                    alt={waitingUser.userName}
+                                    className="size-7 shrink-0 rounded-[7px] object-cover ring-1 ring-white/10"
+                                  />
+                                ) : (
+                                  <div className="flex size-7 shrink-0 items-center justify-center rounded-[7px] border border-[#f97316]/30 bg-[#f97316]/12 font-pixel text-[11px] leading-none text-[#fdba74]">
+                                    {waitingUser.userName[0]?.toUpperCase() || 'U'}
+                                  </div>
+                                )}
+                                <div className="flex min-w-0 flex-col leading-tight">
+                                  <span className="truncate text-[12px] font-medium text-white/95">
+                                    {waitingUser.userName}
+                                  </span>
+                                  <span className="font-mono text-[10px] text-white/40">wants to join</span>
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDenyUser(waitingUser.userId)}
+                                  title={`Deny ${waitingUser.userName}`}
+                                  className="flex size-7 items-center justify-center rounded-[7px] text-white/50 transition-colors hover:bg-white/[0.07] hover:text-red-300 cursor-pointer"
+                                >
+                                  <X size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdmitUser(waitingUser.userId)}
+                                  title={`Admit ${waitingUser.userName}`}
+                                  className="flex h-7 items-center gap-1 rounded-[7px] border border-[#f97316]/45 bg-[#f97316]/15 px-2.5 font-pixel text-[11px] leading-none text-[#fdba74] transition-all hover:border-[#f97316]/75 hover:bg-[#f97316]/25 hover:text-white cursor-pointer"
+                                >
+                                  <Check size={12} />
+                                  <span className="pt-[1px]">Admit</span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+
+                    <span className="hidden sm:inline-block h-4 w-px shrink-0 bg-white/[0.08]" />
+
+                    <button
+                      type="button"
+                      onClick={handleAdmitAll}
+                      title="Admit all waiting participants"
+                      className="hidden sm:flex h-[26px] items-center justify-center gap-1 rounded-[7px] border border-[#f97316]/45 bg-[#f97316]/15 px-2.5 font-pixel text-[11px] leading-none text-[#fdba74] transition-all hover:border-[#f97316]/75 hover:bg-[#f97316]/25 hover:text-white active:scale-[0.97] cursor-pointer"
+                    >
+                      <Check size={12} />
+                      <span className="pt-[1px]">Admit all</span>
+                    </button>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            );
+          })()}
+
+          {/* CastAI Quick Toggle */}
+          <button
+            onClick={() => setActiveSidebar((prev) => (prev === 'ai' ? null : 'ai'))}
+            className={cn(
+              'flex h-9 items-center gap-1.5 rounded-xl border px-3 transition-all duration-200 cursor-pointer',
+              isCastAIOpen
+                ? 'border-[#f97316]/50 bg-[#f97316]/20 text-[#fdba74]'
+                : 'border-white/[0.08] bg-[#1c1b1e] text-white/85 hover:border-[#f97316]/35 hover:bg-[#242327] hover:text-white'
+            )}
+            title={isCastAIOpen ? 'Close CastAI' : 'Open CastAI'}
+          >
+            <CastAIMascot mood={isCastAIOpen ? 'easy' : 'idle'} size={18} animate={isCastAIOpen} />
+            <span className="hidden sm:inline font-pixel text-[12px] leading-none pt-[1px]">CastAI</span>
+          </button>
+        </div>
+      </header>
+
+      {/* 2. Dedicated Main Stage + Non-Overlapping Side Panel Row */}
+      <div className="relative z-10 flex min-h-0 flex-1 flex-row gap-3 overflow-hidden px-3 sm:px-5 pb-1">
+        {/* Main Call Video Stage — smoothly resizes beside the side panel */}
+        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col transition-all duration-300 ease-out">
+          <div className="min-h-0 flex-1">{CallLayout()}</div>
+        </div>
+
+        {/* Dedicated Desktop Side Panel — sits beside the call, never overlapping it */}
+        <AnimatePresence initial={false}>
+          {!isMobile && activeSidebar === 'transcripts' && (
+            <motion.aside
+              key="sidebar-transcripts"
+              initial={{ width: 0, opacity: 0, x: 16 }}
+              animate={{ width: 372, opacity: 1, x: 0 }}
+              exit={{ width: 0, opacity: 0, x: 16 }}
+              transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+              className="hidden md:flex h-full shrink-0 flex-col overflow-hidden"
+            >
+              <div className="h-full w-[372px]">
+                <GoogleMeetTranscriptsSidebar
+                  onClose={() => setActiveSidebar(null)}
+                  isListening={captionsOnInMeeting}
+                  isMicMuted={isMicMuted}
+                  onStart={handleStartTranscriptionFromSidebar}
+                  onStop={handleStopTranscriptionFromSidebar}
+                  transcripts={meetingTranscripts}
+                  interimText={interimText || remoteInterimText}
+                  activeSpeakerName={interimText ? displayName : remoteInterimSpeaker}
+                  localSpeakerName={displayName}
+                  onOpenCastAI={() => setActiveSidebar('ai')}
+                  slotState={sttSlotState}
+                />
+              </div>
+            </motion.aside>
+          )}
+
+          {!isMobile && activeSidebar === 'ai' && (
+            <motion.aside
+              key="sidebar-castai"
+              initial={{ width: 0, opacity: 0, x: 16 }}
+              animate={{ width: 372, opacity: 1, x: 0 }}
+              exit={{ width: 0, opacity: 0, x: 16 }}
+              transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+              className="hidden md:flex h-full shrink-0 flex-col overflow-hidden"
+            >
+              <div className="h-full w-[372px]">
+                <GoogleMeetCastAISidebar
+                  onClose={() => setActiveSidebar(null)}
+                  transcripts={meetingTranscripts}
+                  userName={displayName}
+                  onOpenTranscripts={() => setActiveSidebar('transcripts')}
+                  threads={aiChatThreads}
+                  activeThreadId={activeAIChatId}
+                  onThreadsChange={setAiChatThreads}
+                  onSelectThread={setActiveAIChatId}
+                />
+              </div>
+            </motion.aside>
+          )}
+
+          {!isMobile && activeSidebar === 'people' && (
+            <motion.aside
+              key="sidebar-people"
+              initial={{ width: 0, opacity: 0, x: 16 }}
+              animate={{ width: 360, opacity: 1, x: 0 }}
+              exit={{ width: 0, opacity: 0, x: 16 }}
+              transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+              className="hidden md:flex h-full shrink-0 flex-col overflow-hidden"
+            >
+              <div className="h-full w-[360px]">
+                <GoogleMeetPeopleSidebar
+                  onClose={() => setActiveSidebar(null)}
+                  participants={tileParticipants}
+                  userRoles={userRoles}
+                  setUserRoles={setUserRoles}
+                  call={call}
+                  toast={toast}
+                  isAllMuted={isAllMuted}
+                  setIsAllMuted={setIsAllMuted}
+                  pinnedSessionId={pinnedSessionId}
+                  setPinnedSessionId={setPinnedSessionId}
+                  isHost={isHost}
+                  onRemoveParticipant={handleRemoveParticipant}
+                />
+              </div>
+            </motion.aside>
+          )}
+        </AnimatePresence>
       </div>
 
-      {/* Mobile Drawer for Transcripts and People */}
+      {/* Mobile Drawer for Transcripts, CastAI, and People */}
       <Drawer
         open={isMobile && Boolean(activeSidebar)}
         onOpenChange={(open) => {
           if (!open) setActiveSidebar(null);
         }}
       >
-        <DrawerContent className="md:hidden bg-[#202124] border-t border-[#3c4043] text-white p-0 max-h-[85vh] rounded-t-2xl overflow-hidden focus:outline-none">
+        <DrawerContent className="md:hidden bg-[#161618] border-t border-white/10 text-white p-0 max-h-[85vh] rounded-t-2xl overflow-hidden focus:outline-none">
           <DrawerHeader className="sr-only">
             <DrawerTitle>
               {activeSidebar === 'transcripts' ? 'Transcripts' : activeSidebar === 'ai' ? 'CastAI Assistant' : 'People'}
@@ -1960,7 +2591,8 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
 
           <div className="h-[75vh] w-full overflow-hidden flex flex-col">
             {activeSidebar === 'transcripts' && (
-              <GoogleMeetTranscriptsSidebar 
+              <GoogleMeetTranscriptsSidebar
+                inDrawer
                 onClose={() => setActiveSidebar(null)}
                 isListening={captionsOnInMeeting}
                 isMicMuted={isMicMuted}
@@ -1971,20 +2603,27 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
                 activeSpeakerName={interimText ? displayName : remoteInterimSpeaker}
                 localSpeakerName={displayName}
                 onOpenCastAI={() => setActiveSidebar('ai')}
+                slotState={sttSlotState}
               />
             )}
             {activeSidebar === 'ai' && (
-              <GoogleMeetCastAISidebar 
+              <GoogleMeetCastAISidebar
+                inDrawer
                 onClose={() => setActiveSidebar(null)}
                 transcripts={meetingTranscripts}
                 userName={displayName}
                 onOpenTranscripts={() => setActiveSidebar('transcripts')}
+                threads={aiChatThreads}
+                activeThreadId={activeAIChatId}
+                onThreadsChange={setAiChatThreads}
+                onSelectThread={setActiveAIChatId}
               />
             )}
             {activeSidebar === 'people' && (
-              <GoogleMeetPeopleSidebar 
+              <GoogleMeetPeopleSidebar
+                inDrawer
                 onClose={() => setActiveSidebar(null)}
-                participants={participants}
+                participants={tileParticipants}
                 userRoles={userRoles}
                 setUserRoles={setUserRoles}
                 call={call}
@@ -1994,19 +2633,24 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
                 pinnedSessionId={pinnedSessionId}
                 setPinnedSessionId={setPinnedSessionId}
                 isHost={isHost}
+                onRemoveParticipant={handleRemoveParticipant}
               />
             )}
           </div>
         </DrawerContent>
       </Drawer>
-      
-      {/* 3. Controls Area - Pinned All The Way Down to Absolute Bottom */}
-      <div className="absolute bottom-2 sm:bottom-4 left-0 right-0 w-full flex justify-between items-center px-2 sm:px-8 z-30 bg-transparent select-none pb-[env(safe-area-inset-bottom,0px)]">
-        {/* Bottom Left: Spacer (since time & code moved to top left) */}
-        <div className="hidden md:block w-[240px]" />
 
-        {/* Bottom Center: Google Meet Controls Dock */}
-        <div className="flex items-center gap-2 sm:gap-3 relative mx-auto md:mx-0">
+      {/* 3. Dedicated Bottom Control Bar — 1:1 Google Meet ergonomics, CastTalk Ember-Dark palette */}
+      <footer className="relative z-30 flex h-[70px] sm:h-[76px] shrink-0 w-full items-center justify-between px-3 sm:px-6 select-none pb-[env(safe-area-inset-bottom,0px)]">
+        {/* Bottom Left: Meeting Title */}
+        <div className="hidden md:flex w-[220px] items-center min-w-0">
+          <span className="truncate text-[13px] font-medium text-white/85" title={(call?.state?.custom as any)?.title || 'CastTalk Meeting'}>
+            {(call?.state?.custom as any)?.title || 'CastTalk Meeting'}
+          </span>
+        </div>
+
+        {/* Bottom Center: Controls Dock */}
+        <div className="relative mx-auto flex items-center gap-2 sm:gap-2.5 md:mx-0">
 
           {/* DESKTOP Microphone Combined Pill */}
           <div className="hidden md:flex items-center bg-[#3c4043] rounded-xl p-0.5 shadow-md border border-[#3c4043]/10">
@@ -2119,7 +2763,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
             aria-pressed={isCcActive}
             className={cn(
               "md:hidden relative size-11 rounded-2xl transition-colors flex items-center justify-center border shadow-md",
-              isCcActive ? "bg-[#a8c7fa] text-[#041e49] border-transparent" : "bg-[#3c4043] text-white border-transparent"
+              isCcActive ? "bg-[#f97316] text-white border-transparent" : "bg-[#222226] text-white border-white/[0.08]"
             )}
             title={isCcActive ? "Turn Off Captions" : "Turn On Captions"}
           >
@@ -2153,7 +2797,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
               className={cn(
                 "p-2 rounded-r-xl transition-colors flex items-center justify-center min-w-[42px] h-[42px] cursor-pointer",
                 isCcActive 
-                  ? "bg-[#a8c7fa] text-[#041e49] hover:bg-[#b8d7fb] rounded-r-xl font-bold" 
+                  ? "bg-[#f97316] text-white hover:bg-[#ea580c] rounded-r-xl font-bold" 
                   : "text-white hover:bg-white/10"
               )}
               title={isCcActive ? "Turn Off Captions & Transcription" : "Turn On Captions & Transcription"}
@@ -2167,7 +2811,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
             onClick={toggleScreenShare}
             className={cn(
               "hidden md:flex size-11 sm:size-12 rounded-2xl transition-colors items-center justify-center border shadow-md cursor-pointer",
-              isScreenSharing ? "bg-[#a8c7fa] text-[#041e49] border-transparent hover:bg-[#b8d7fb]" : "bg-[#3c4043] text-white border-transparent hover:bg-[#4a4f54]"
+              isScreenSharing ? "bg-[#f97316] text-white border-transparent hover:bg-[#ea580c]" : "bg-[#222226] text-white border-white/[0.08] hover:bg-[#2c2c32]"
             )}
             title="Present Now"
           >
@@ -2180,8 +2824,8 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
             className={cn(
               "size-11 sm:size-12 rounded-2xl transition-all flex items-center justify-center border shadow-md",
               isHandRaised 
-                ? "bg-[#6fd98b] text-[#04210c] hover:bg-[#5cdb87] border-transparent font-bold" 
-                : "bg-[#3c4043] text-white border-transparent hover:bg-[#4a4f54]"
+                ? "bg-[#f97316] text-white hover:bg-[#ea580c] border-transparent font-bold" 
+                : "bg-[#222226] text-white border-white/[0.08] hover:bg-[#2c2c32]"
             )}
             title={isHandRaised ? "Lower Hand" : "Raise Hand"}
           >
@@ -2194,12 +2838,33 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
               <DropdownMenuTrigger className="size-11 rounded-2xl bg-[#3c4043] text-white hover:bg-[#4a4f54] transition-colors border border-transparent outline-none focus:outline-none shadow-md flex items-center justify-center">
                 <DotsThreeVertical size={18} weight="bold" />
               </DropdownMenuTrigger>
-              <DropdownMenuContent className="bg-[#202124] border border-[#3c4043] text-white rounded-xl shadow-2xl mb-4 min-w-[210px] p-1.5 z-50 font-sans">
+              <DropdownMenuContent
+                onCloseAutoFocus={(e) => {
+                  if (openingDrawerFromMenuRef.current) {
+                    e.preventDefault();
+                    openingDrawerFromMenuRef.current = false;
+                  }
+                }}
+                className="bg-[#202124] border border-[#3c4043] text-white rounded-xl shadow-2xl mb-4 min-w-[210px] p-1.5 z-50 font-sans"
+              >
                 <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest px-3 py-1.5 border-b border-[#3c4043]/50 mb-1">Meeting Options</div>
                 
-                {/* Mobile-only options: CastAI, Transcripts, Captions */}
+                {/* Mobile-only options: Participants, CastAI, Transcripts, Present */}
+                <DropdownMenuItem
+                  onSelect={() => toggleSidebarSafely('people')}
+                  className="flex items-center justify-between gap-3 cursor-pointer rounded-lg px-3 py-2 text-xs hover:bg-white/5 text-slate-200"
+                >
+                  <span className="flex items-center gap-3">
+                    <Users size={16} weight="bold" />
+                    <span>{showParticipants ? 'Close Participants' : 'Participants'}</span>
+                  </span>
+                  <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-white/80">
+                    {tileParticipants.length || 1}
+                  </span>
+                </DropdownMenuItem>
+
                 <DropdownMenuItem 
-                  onClick={() => setActiveSidebar((prev) => prev === 'ai' ? null : 'ai')}
+                  onSelect={() => toggleSidebarSafely('ai')}
                   className="flex items-center gap-3 cursor-pointer rounded-lg px-3 py-2 text-xs hover:bg-white/5 text-slate-200"
                 >
                   <Sparkle size={16} weight="bold" className="text-[#fdba74]" />
@@ -2207,7 +2872,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
                 </DropdownMenuItem>
 
                 <DropdownMenuItem 
-                  onClick={() => setActiveSidebar((prev) => prev === 'transcripts' ? null : 'transcripts')}
+                  onSelect={() => toggleSidebarSafely('transcripts')}
                   className="flex items-center gap-3 cursor-pointer rounded-lg px-3 py-2 text-xs hover:bg-white/5 text-slate-200"
                 >
                   <ClosedCaptioning size={16} weight="bold" />
@@ -2243,9 +2908,40 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
           </button>
         </div>
 
-        {/* Bottom Right: Spacer (mirrors bottom left to keep center dock controls centered) */}
-        <div className="hidden md:block w-[240px]" />
-      </div>
+        {/* Bottom Right: Participants & Transcripts shortcuts (CastAI lives in top-right) */}
+        <div className="hidden md:flex w-[220px] items-center justify-end gap-1.5">
+          <button
+            type="button"
+            onClick={() => setActiveSidebar((prev) => (prev === 'people' ? null : 'people'))}
+            className={cn(
+              'relative flex size-10 items-center justify-center rounded-xl border transition-all duration-200 cursor-pointer',
+              showParticipants
+                ? 'border-[#f97316]/45 bg-[#f97316]/15 text-[#fdba74]'
+                : 'border-transparent bg-transparent text-white/70 hover:bg-white/[0.07] hover:text-white'
+            )}
+            title="Participants"
+          >
+            <Users size={18} weight={showParticipants ? 'fill' : 'bold'} />
+            <span className="absolute -right-0.5 -top-0.5 flex min-w-4 h-4 items-center justify-center rounded-full bg-white/15 px-1 font-mono text-[9px] text-white">
+              {tileParticipants.length || 1}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveSidebar((prev) => (prev === 'transcripts' ? null : 'transcripts'))}
+            className={cn(
+              'flex size-10 items-center justify-center rounded-xl border transition-all duration-200 cursor-pointer',
+              isTranscriptsOpen
+                ? 'border-[#f97316]/45 bg-[#f97316]/15 text-[#fdba74]'
+                : 'border-transparent bg-transparent text-white/70 hover:bg-white/[0.07] hover:text-white'
+            )}
+            title="Transcripts"
+          >
+            <ChatCircle size={18} weight={isTranscriptsOpen ? 'fill' : 'bold'} />
+          </button>
+        </div>
+      </footer>
     </section>
   );
 };

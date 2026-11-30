@@ -61,6 +61,7 @@ const StreamVideoProvider = ({ children }: { children: ReactNode }) => {
     const client = new StreamVideoClient({
       apiKey: API_KEY,
       options: {
+        logLevel: 'error',
         timeout: 30000,
         axiosRequestConfig: { timeout: 30000 },
       },

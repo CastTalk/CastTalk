@@ -7,21 +7,30 @@ import { checkPrivacyPolicy } from '@/ai-context/policies/privacy.policy';
 import { EventStreamDispatcher, TaskState } from '@/lib/agent-sse';
 import { appwrite } from '@/lib/appwrite';
 import { Query } from 'node-appwrite';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
+import { getOrFetch } from '@/lib/server-cache';
+import { buildMeetingMemoryPromptSection } from '@/lib/meeting-memory';
 
 // Never prerender at build time: every request needs the live session/DB.
 export const dynamic = 'force-dynamic';
 
-async function getAIUserContext(userId: string): Promise<string> {
+async function getAIUserContext(userId: string, bypassCache = false): Promise<string> {
   if (!userId) return '';
+  const cacheKey = `ai-context:${userId}`;
+
   const fetchContext = async (): Promise<string> => {
     const DATABASE_ID = 'castdb';
+    // SARGable range cutoff: only scan schedules from the last 24h onward via idx_sched_owner_starts
+    const recentCutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
-    // Fetch schedules & tasks in parallel (and reuse schedules for recordings
-    // instead of querying the schedules collection twice sequentially).
+    // Fetch schedules & tasks in parallel with explicit column projection (no SELECT *)
     const [schedulesRes, tasksRes] = await Promise.all([
       appwrite.databases
         .listDocuments(DATABASE_ID, 'schedules', [
           Query.equal('createdBy', userId),
+          Query.greaterThanEqual('startsAt', recentCutoffIso),
+          Query.orderAsc('startsAt'),
+          Query.select(['meetingId', 'title', 'startsAt', 'duration', 'meetingType']),
           Query.limit(100),
         ])
         .catch((err) => {
@@ -31,6 +40,7 @@ async function getAIUserContext(userId: string): Promise<string> {
       appwrite.databases
         .listDocuments(DATABASE_ID, 'tasks', [
           Query.equal('userId', userId),
+          Query.select(['title', 'status', 'dueDate']),
           Query.limit(100),
         ])
         .catch((err) => {
@@ -62,15 +72,25 @@ async function getAIUserContext(userId: string): Promise<string> {
         : 'None';
 
     let recordingsText = 'None';
-    const meetingIds = schedulesDocs.map((d: any) => d.meetingId).filter(Boolean);
+    const meetingIds = Array.from(
+      new Set(schedulesDocs.map((d: any) => d.meetingId).filter(Boolean))
+    ).slice(0, 100);
     if (meetingIds.length > 0) {
+      let recTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const recordingsRes = await appwrite.databases.listDocuments(
-          DATABASE_ID,
-          'recordings',
-          [Query.equal('meetingId', meetingIds), Query.limit(100)]
-        );
-        if (recordingsRes.documents.length > 0) {
+        // Independently cap optional recordings lookup at 1.2s so a slow 2nd DB round-trip
+        // never stalls or discards the already-loaded schedules + tasks context.
+        const recordingsRes = await Promise.race([
+          appwrite.databases.listDocuments(DATABASE_ID, 'recordings', [
+            Query.equal('meetingId', meetingIds),
+            Query.select(['title', 'url', 'duration', 'createdAt']),
+            Query.limit(100),
+          ]),
+          new Promise<null>((resolve) => {
+            recTimer = setTimeout(() => resolve(null), 1200);
+          }),
+        ]);
+        if (recordingsRes && recordingsRes.documents.length > 0) {
           recordingsText = recordingsRes.documents
             .map(
               (d: any) =>
@@ -80,6 +100,8 @@ async function getAIUserContext(userId: string): Promise<string> {
         }
       } catch (err) {
         console.warn('[AI User Context] Failed to fetch recordings:', err);
+      } finally {
+        if (recTimer) clearTimeout(recTimer);
       }
     }
 
@@ -99,15 +121,22 @@ ${recordingsText}
   };
 
   try {
-    // Cap DB context lookup at 3s so an unreachable/slow Appwrite never blocks chat
+    // L1 (0ms) -> Upstash Redis L2 (~260ms) -> Appwrite cold miss (5s cap so Sydney RTT
+    // never drops schedules/tasks context while still protecting chat against DB outages).
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<string>((resolve) => {
       timer = setTimeout(() => {
-        console.warn('[AI User Context] Timed out after 3s, continuing without DB context.');
+        console.warn('[AI User Context] Timed out after 5s, continuing without DB context.');
         resolve('');
-      }, 3000);
+      }, 5000);
     });
-    const result = await Promise.race([fetchContext(), timeout]);
+    const result = await Promise.race([
+      getOrFetch(cacheKey, 60_000, fetchContext, {
+        bypassCache,
+        shouldCache: (val) => Boolean(val),
+      }),
+      timeout,
+    ]);
     if (timer) clearTimeout(timer);
     return result;
   } catch (err) {
@@ -539,19 +568,56 @@ async function generateDynamicTasks(prompt: string, isCompleted: boolean = false
   return generateFallbackTasks(prompt, isCompleted);
 }
 
+const ACTIONABLE_KEYWORDS = [
+  'schedule', 'create', 'book', 'setup', 'set up', 'event', 'meeting',
+  'appointment', 'calendar', 'remind', 'reminder', 'todo', 'to-do',
+  'task', 'invite', 'call room', 'sync', 'cancel', 'delete', 'reschedule',
+  'update', 'modify', 'change', 'host', 'session', 'plan', 'slot', 'week',
+  'summarize', 'summary', 'free', 'busy', 'agenda', 'upcoming'
+];
+
+function isCasualConversation(userMessage: string): boolean {
+  const cleaned = userMessage
+    .toLowerCase()
+    .replace(/[^a-z0-9\s']/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return true;
+  if (ACTIONABLE_KEYWORDS.some((kw) => cleaned.includes(kw))) return false;
+
+  const casualPatterns = [
+    /^(hi|hii+|hello|helo|hey|heyy+|yo|sup|what'?s up|whats up|hiya|howdy)(\s+(there|thre|castai|ai|bot|mate|bro|buddy|friend))?$/,
+    /^good\s+(morning|afternoon|evening|night|day)(\s+\w+)?$/,
+    /^(how\s+are\s+you|how'?s\s+it\s+going|how\s+do\s+you\s+do|kamusta|kumusta|musta)(\s+\w+)*$/,
+    /^(thanks|thank\s+you|thx|ty|appreciate\s+it|ok|okay|k|cool|nice|great|awesome|got\s+it|alright|sure|yes|no|yep|nope|bye|goodbye|see\s+ya|cya|test|testing)$/,
+    /^(who\s+are\s+you|what\s+can\s+you\s+do|what\s+are\s+you)$/,
+  ];
+  return casualPatterns.some((re) => re.test(cleaned));
+}
+
 async function classifyMode(userMessage: string): Promise<{ mode: 'chat' | 'deep_search' | 'automate'; confidence: number; reason: string }> {
   const lower = userMessage.toLowerCase();
-  
+
+  // Informational recall questions about past/live meetings ("what happened in Hola Meeting",
+  // "summarize our sync", "who attended", "action items from...") should answer directly in
+  // chat/search mode instead of launching the Automate scheduling workflow!
+  const isMeetingRecallQuestion =
+    /\b(what\s+happen(ed|d)?|recap|summar(ize|y)|notes?\s+(from|of|for)|transcript|action\s+items?|decisions?\s+(from|in)|who\s+(said|attended|was\s+in)|what\s+did\s+(we|they|\w+)\s+(discuss|say|talk|decide|agree))\b/i.test(
+      userMessage
+    );
+  if (isMeetingRecallQuestion) {
+    return { mode: 'chat', confidence: 1.0, reason: 'Meeting memory recall question' };
+  }
+
   const automateKeywords = [
-    'schedule', 'create', 'book', 'setup', 'set up', 'event', 'meeting', 
-    'appointment', 'calendar', 'remind', 'reminder', 'todo', 'to-do', 
-    'task', 'invite', 'call room', 'sync', 'cancel', 'delete', 'reschedule',
-    'update', 'modify', 'change', 'host', 'session', 'plan'
+    'schedule', 'create', 'book', 'setup', 'set up', 'appointment',
+    'remind', 'reminder', 'todo', 'to-do', 'invite', 'call room',
+    'cancel', 'delete', 'reschedule', 'update', 'modify', 'change', 'plan'
   ];
-  
+
   const searchKeywords = [
-    'analyze', 'analysis', 'deep search', 'research', 'audit', 'investigate', 
-    'investigation', 'explain', 'why', 'insights', 'compare', 'comparison', 
+    'analyze', 'analysis', 'deep search', 'research', 'audit', 'investigate',
+    'investigation', 'explain', 'why', 'insights', 'compare', 'comparison',
     'report', 'overview', 'details about'
   ];
 
@@ -576,6 +642,13 @@ export async function POST(req: Request) {
     if (!caller) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'api:chat',
+      identifier: caller.id,
+      limit: 20,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
     const isGuest = caller.kind === 'guest';
     // Guests chat without any database context (they have none)
     const userId = isGuest ? '' : caller.id;
@@ -593,7 +666,19 @@ export async function POST(req: Request) {
     (async () => {
       try {
         const referenceDateTime = currentDateTime || new Date().toISOString();
-        const userContextText = await getAIUserContext(userId);
+        const lastUserMsg = messages[messages.length - 1]?.content || '';
+        const casualTalk = isCasualConversation(lastUserMsg);
+        // Always serve schedules/tasks from Redis-first cache (version-invalidated on writes so never stale);
+        // fetch hierarchical meeting memory (Redis Tier-1 + targeted Tier-2) in parallel!
+        const [userContextText, meetingMemoryText] = casualTalk
+          ? ['', '']
+          : await Promise.all([
+              getAIUserContext(userId, false),
+              buildMeetingMemoryPromptSection(userId, lastUserMsg).catch((err) => {
+                console.warn('[AI Meeting Memory] Retrieval failed:', err?.message);
+                return '';
+              }),
+            ]);
         const systemPromptContent = `${systemPromptTemplate}
 
 Strict Time Grounding:
@@ -601,7 +686,8 @@ Strict Time Grounding:
 - You MUST use this exact date and time reference to resolve relative temporal terms such as "today", "tomorrow", "7:30 PM", "in 2 hours", etc.
 - Always check that any meeting you plan is strictly in the future relative to this current date and time reference.
 
-${userContextText}`;
+${userContextText}
+${meetingMemoryText ? `\n=== MEETING MEMORY CONTEXT (REDIS-FIRST HIERARCHICAL RETRIEVAL) ===\n${meetingMemoryText}\n==================================================================` : ''}`;
 
         const systemMessage: OpenRouterMessage = {
           role: 'system',
@@ -609,19 +695,20 @@ ${userContextText}`;
         };
 
         const finalMessages = [systemMessage, ...messages];
-
-        const lastUserMsg = messages[messages.length - 1]?.content || '';
         
         let effectiveMode: 'chat' | 'deep_search' | 'automate' = 'chat';
         let source: 'user' | 'classifier' = 'classifier';
         let confidence = 1.0;
 
-        if (mode === 'think') {
+        if (mode === 'think' && !casualTalk) {
           effectiveMode = 'automate';
           source = 'user';
-        } else if (mode === 'search') {
+        } else if (mode === 'search' && !casualTalk) {
           effectiveMode = 'deep_search';
           source = 'user';
+        } else if (casualTalk) {
+          effectiveMode = 'chat';
+          source = 'classifier';
         } else {
           // Classifier runs only if no manual mode was selected
           const result = await classifyMode(lastUserMsg);

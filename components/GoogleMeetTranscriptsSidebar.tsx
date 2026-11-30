@@ -1,12 +1,13 @@
 'use client';
 
-import React, { useEffect, useRef } from 'react';
-import { 
-  X, 
-  Sparkle, 
-  ClosedCaptioning, 
-  MicrophoneSlash, 
-  StopCircle
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  X,
+  Sparkle,
+  ClosedCaptioning,
+  MicrophoneSlash,
+  Copy,
+  Check,
 } from '@/components/icons';
 import { cn } from '@/lib/utils';
 
@@ -31,6 +32,17 @@ interface GoogleMeetTranscriptsSidebarProps {
   activeSpeakerName?: string;
   localSpeakerName?: string;
   onOpenCastAI?: () => void;
+  slotState?: 'idle' | 'queued' | 'active';
+  inDrawer?: boolean;
+}
+
+interface GroupedEntry {
+  id: string;
+  speaker: string;
+  avatar?: string;
+  timestamp: number;
+  text: string;
+  isLocal?: boolean;
 }
 
 export const GoogleMeetTranscriptsSidebar: React.FC<GoogleMeetTranscriptsSidebarProps> = ({
@@ -44,157 +56,236 @@ export const GoogleMeetTranscriptsSidebar: React.FC<GoogleMeetTranscriptsSidebar
   activeSpeakerName,
   localSpeakerName = 'You',
   onOpenCastAI,
+  slotState = 'idle',
+  inDrawer = false,
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
 
-  // Auto-scroll to bottom on new transcripts or interim updates
+  // Merge consecutive short fragments from the same speaker within 45s into
+  // cohesive editorial paragraphs instead of choppy 1-word rows.
+  const grouped = useMemo<GroupedEntry[]>(() => {
+    const out: GroupedEntry[] = [];
+    for (const item of transcripts) {
+      const cleaned = (item.text || '').trim();
+      if (!cleaned) continue;
+      const last = out[out.length - 1];
+      if (
+        last &&
+        last.speaker === item.speaker &&
+        item.timestamp - last.timestamp < 45_000
+      ) {
+        last.text = `${last.text} ${cleaned}`;
+        last.timestamp = item.timestamp;
+        if (!last.avatar && item.avatar) last.avatar = item.avatar;
+      } else {
+        out.push({
+          id: item.id,
+          speaker: item.speaker,
+          avatar: item.avatar,
+          timestamp: item.timestamp,
+          text: cleaned,
+          isLocal: item.isLocal,
+        });
+      }
+    }
+    return out;
+  }, [transcripts]);
+
   useEffect(() => {
     if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      scrollRef.current.scrollTo({
+        top: scrollRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
     }
-  }, [transcripts, interimText]);
+  }, [grouped, interimText]);
 
-  const formatTime = (timestamp: number) => {
-    return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const formatTime = (timestamp: number) =>
+    new Date(timestamp).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+  const handleCopyTranscript = async () => {
+    if (grouped.length === 0) return;
+    const text = grouped
+      .map((g) => `[${formatTime(g.timestamp)}] ${g.speaker}: ${g.text}`)
+      .join('\n\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedAll(true);
+      setTimeout(() => setCopiedAll(false), 1800);
+    } catch {
+      // clipboard unavailable
+    }
   };
 
-  const hasTranscripts = transcripts.length > 0 || (interimText && interimText.trim().length > 0);
+  const hasTranscripts = grouped.length > 0 || Boolean(interimText?.trim());
   const currentSpeaker = activeSpeakerName || localSpeakerName;
 
   return (
-    <div className="flex flex-col h-full w-full bg-[#202124] text-white rounded-2xl border border-[#3c4043] shadow-2xl overflow-hidden font-sans select-none">
+    <div
+      className={cn(
+        'flex h-full w-full flex-col overflow-hidden text-white select-none',
+        inDrawer
+          ? 'bg-transparent'
+          : 'rounded-2xl border border-white/[0.08] bg-[#161618] shadow-[0_24px_60px_-24px_rgba(0,0,0,0.75)]'
+      )}
+    >
       {/* Header */}
-      <div className="flex items-center justify-between px-5 py-4 border-b border-[#3c4043]/60 bg-[#202124] shrink-0">
-        <h2 className="font-pixel text-lg font-normal text-white">Transcripts</h2>
-        <button 
-          onClick={onClose}
-          className="p-1.5 -mr-1 rounded-full hover:bg-white/10 text-slate-300 hover:text-white transition-colors cursor-pointer"
-          title="Close transcripts"
-        >
-          <X size={18} weight="bold" />
-        </button>
+      <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-3.5">
+        <div className="flex items-center gap-2.5">
+          <span
+            className={cn(
+              'size-2 shrink-0 rounded-full transition-colors duration-300',
+              isListening
+                ? isMicMuted
+                  ? 'bg-amber-400'
+                  : 'bg-[#f97316] shadow-[0_0_10px_rgba(249,115,22,0.8)]'
+                : 'bg-white/25'
+            )}
+          />
+          <h2 className="m-0 font-pixel text-[17px] font-normal leading-none tracking-tight text-white">
+            Transcripts
+          </h2>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {grouped.length > 0 && (
+            <button
+              type="button"
+              onClick={handleCopyTranscript}
+              className="flex h-8 items-center gap-1.5 rounded-lg px-2.5 font-mono text-[11px] text-white/60 transition-colors hover:bg-white/[0.06] hover:text-white cursor-pointer"
+              title="Copy full transcript"
+            >
+              {copiedAll ? (
+                <>
+                  <Check size={13} className="text-emerald-400" />
+                  <span className="text-emerald-400">Copied</span>
+                </>
+              ) : (
+                <>
+                  <Copy size={13} />
+                  <span>Copy</span>
+                </>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex size-8 items-center justify-center rounded-lg text-white/55 transition-colors hover:bg-white/[0.07] hover:text-white cursor-pointer"
+            title="Close transcripts"
+          >
+            <X size={16} weight="bold" />
+          </button>
+        </div>
       </div>
 
-      {/* Main Content Area */}
+      {/* Layered Status Strip (Kole Jain style) — standby/listening managed automatically */}
+      <div className="flex shrink-0 items-center justify-between border-b border-white/[0.06] bg-[#1c1b1e] px-4 py-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-mono text-[11px] tracking-wide text-white/60 truncate">
+            {isListening
+              ? isMicMuted
+                ? 'STANDBY · MIC MUTED'
+                : slotState === 'queued'
+                  ? 'QUEUED · WAITING FOR SLOT'
+                  : interimText
+                    ? 'LIVE · LISTENING'
+                    : 'LIVE · STANDBY'
+              : 'OFF'}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {onOpenCastAI && (
+            <button
+              type="button"
+              onClick={onOpenCastAI}
+              className="flex items-center gap-1.5 rounded-lg border border-[#f97316]/25 bg-[#f97316]/10 px-2.5 py-1 font-mono text-[11px] text-[#fdba74] transition-colors hover:border-[#f97316]/45 hover:bg-[#f97316]/20 cursor-pointer"
+              title="Ask CastAI about this transcript"
+            >
+              <Sparkle size={12} weight="fill" />
+              <span>Ask CastAI</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Main Content */}
       {!isListening && !hasTranscripts ? (
-        /* Empty / Not Started State (Exact Google Meet illustration layout) */
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center overflow-y-auto">
-          {/* Google Meet Document / Speech Illustration */}
-          <div className="w-48 h-36 mb-6 relative flex items-center justify-center">
-            <svg viewBox="0 0 200 150" className="w-full h-full text-slate-400" fill="none" xmlns="http://www.w3.org/2000/svg">
-              {/* Whiteboard / Sheet */}
-              <rect x="35" y="25" width="130" height="95" rx="6" fill="#2d2f34" stroke="#5f6368" strokeWidth="2" />
-              {/* Top blue bar */}
-              <path d="M35 31 C35 27.6863 37.6863 25 41 25 L159 25 C162.314 25 165 27.6863 165 31 L165 38 L35 38 Z" fill="#fdba74" />
-              {/* Text lines */}
-              <rect x="48" y="48" width="80" height="4" rx="2" fill="#5f6368" />
-              <rect x="48" y="58" width="104" height="4" rx="2" fill="#3c4043" />
-              <rect x="48" y="68" width="92" height="4" rx="2" fill="#3c4043" />
-              <rect x="48" y="78" width="60" height="4" rx="2" fill="#3c4043" />
-              {/* Speech bubble */}
-              <rect x="100" y="88" width="55" height="24" rx="12" fill="#f97316" />
-              <circle cx="114" cy="100" r="2" fill="#ffffff" />
-              <circle cx="127" cy="100" r="2" fill="#ffffff" />
-              <circle cx="140" cy="100" r="2" fill="#ffffff" />
-              {/* Mini avatar figure */}
-              <circle cx="48" cy="102" r="8" fill="#a8c7fa" />
-              <path d="M40 120 C40 114 43 111 48 111 C53 111 56 114 56 120" stroke="#a8c7fa" strokeWidth="2" strokeLinecap="round" />
-            </svg>
+        <div className="flex flex-1 flex-col items-center justify-center px-6 py-8 text-center">
+          <div className="mb-4 flex size-12 items-center justify-center rounded-2xl border border-[#f97316]/25 bg-[#f97316]/10 text-[#fdba74]">
+            <ClosedCaptioning size={24} weight="bold" />
           </div>
-
-          <h3 className="text-base font-semibold text-white mb-2">Transcribe this call</h3>
-          <p className="text-xs text-slate-400 leading-relaxed max-w-[280px] mb-8">
-            Real-time speech to text will be generated as participants speak. Bilingual Tagalog and English (Taglish) is supported.
+          <h3 className="font-pixel text-[17px] font-normal text-white">
+            Live meeting record
+          </h3>
+          <p className="mt-2 max-w-[260px] font-serif text-[14px] leading-relaxed text-white/55">
+            Capture spoken dialogue in real time. Supports English and Taglish automatically, with instant CastAI memory.
           </p>
-
           <button
+            type="button"
             onClick={onStart}
-            className="px-6 py-2.5 bg-[#f97316] hover:bg-[#ea580c] active:bg-[#c2410c] text-white text-sm font-medium rounded-full transition-all shadow-md flex items-center gap-2 cursor-pointer"
+            className="mt-6 inline-flex items-center gap-2 rounded-xl bg-[#f97316] px-5 py-2.5 text-[13px] font-medium text-white shadow-[0_10px_28px_-12px_rgba(249,115,22,0.85)] transition-all duration-200 hover:bg-[#ea580c] active:scale-[0.98] cursor-pointer"
           >
-            <ClosedCaptioning size={18} weight="bold" />
+            <ClosedCaptioning size={16} weight="bold" />
             <span>Start transcription</span>
           </button>
         </div>
       ) : (
-        /* Active Transcription View */
-        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-          {/* Subheader / Status & Action bar */}
-          <div className="flex items-center justify-between px-4 py-2.5 bg-[#1e1f21] border-b border-[#3c4043]/50 text-xs shrink-0">
-            <div className="flex items-center gap-2">
-              <span className="relative flex h-2 w-2">
-                <span className={cn(
-                  "animate-ping absolute inline-flex h-full w-full rounded-full opacity-75",
-                  isListening && !isMicMuted ? "bg-orange-400" : "bg-amber-400"
-                )} />
-                <span className={cn(
-                  "relative inline-flex rounded-full h-2 w-2",
-                  isListening && !isMicMuted ? "bg-orange-500" : "bg-amber-500"
-                )} />
-              </span>
-              <span className="font-medium text-slate-300">
-                {isListening ? (isMicMuted ? 'Transcription on (Muted)' : 'Transcribing live') : 'Transcription paused'}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {/* CastAI Button */}
-              <button
-                onClick={onOpenCastAI}
-                className="flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium bg-[#f97316]/20 text-[#fdba74] hover:bg-[#f97316]/30 transition-colors border border-[#fdba74]/30 cursor-pointer"
-                title="Open CastAI Assistant with meeting memory"
-              >
-                <Sparkle size={14} weight="fill" className="text-[#fdba74]" />
-                <span>CastAI</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Mic Muted Banner */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {isListening && isMicMuted && (
-            <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 flex items-center gap-2 text-amber-300 text-xs shrink-0">
-              <MicrophoneSlash size={16} weight="bold" className="shrink-0" />
-              <span>Your microphone is muted. Unmute to capture your voice.</span>
+            <div className="flex shrink-0 items-center gap-2 border-b border-amber-400/15 bg-amber-500/[0.08] px-4 py-2 text-[12px] text-amber-200/90">
+              <MicrophoneSlash size={14} weight="bold" className="shrink-0 text-amber-300" />
+              <span className="truncate">Your mic is muted — listening to others only.</span>
             </div>
           )}
 
-          {/* Transcript Scroll Area */}
-          <div 
-            ref={scrollRef} 
-            className="flex-1 overflow-y-auto p-4 space-y-4 no-scrollbar min-h-0"
+          <div
+            ref={scrollRef}
+            className="no-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4"
           >
-            {transcripts.map((item, index) => {
-              const isLastItem = index === transcripts.length - 1;
-              const isCurrentSpeaker = item.speaker === currentSpeaker;
-              const hasActiveTrailer = isLastItem && isCurrentSpeaker && isListening && !!interimText;
+            {grouped.length === 0 && !interimText && (
+              <div className="flex h-full flex-col items-center justify-center text-center py-10">
+                <span className="font-mono text-[11px] uppercase tracking-widest text-white/35">
+                  Waiting for speech...
+                </span>
+              </div>
+            )}
+
+            {grouped.map((item, index) => {
+              const isLast = index === grouped.length - 1;
+              const showTrailer = isLast && item.speaker === currentSpeaker && isListening && Boolean(interimText);
 
               return (
-                <div key={item.id} className="flex gap-3 text-left">
+                <div key={item.id} className="group flex items-start gap-3 text-left">
                   {item.avatar ? (
-                    <img 
-                      src={item.avatar} 
-                      alt={item.speaker} 
-                      className="w-8 h-8 rounded-full object-cover shrink-0 mt-0.5" 
+                    <img
+                      src={item.avatar}
+                      alt={item.speaker}
+                      className="mt-0.5 size-7 shrink-0 rounded-full object-cover ring-1 ring-white/10"
                     />
                   ) : (
-                    <div className="w-8 h-8 rounded-full bg-[#3c4043] border border-white/10 flex items-center justify-center text-xs font-semibold text-white uppercase shrink-0 mt-0.5">
+                    <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-white/10 bg-white/[0.06] font-pixel text-[11px] uppercase text-[#fdba74]">
                       {item.speaker[0] || 'U'}
                     </div>
                   )}
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-baseline gap-2 mb-1">
-                      <span className="font-semibold text-xs text-white truncate max-w-[170px]">
+
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-1 flex items-baseline justify-between gap-2">
+                      <span className="truncate text-[12px] font-medium text-white/90">
                         {item.speaker}
                       </span>
-                      <span className="text-[10px] text-slate-400 font-normal">
+                      <span className="shrink-0 font-mono text-[10px] text-white/35">
                         {formatTime(item.timestamp)}
                       </span>
                     </div>
-                    <p className="text-[13px] text-slate-200 leading-relaxed break-words">
+                    <p className="font-serif text-[14.5px] leading-[1.6] text-white/80 break-words select-text">
                       {item.text}
-                      {hasActiveTrailer && (
-                        <span className="text-slate-300">
+                      {showTrailer && (
+                        <span className="text-white/55">
                           {' '}{interimText}
-                          <span className="inline-block w-1.5 h-3.5 ml-1 bg-[#fdba74] animate-pulse align-middle rounded-xs" />
+                          <span className="ml-1 inline-block h-3.5 w-1 animate-pulse rounded-full bg-[#f97316] align-middle" />
                         </span>
                       )}
                     </p>
@@ -203,28 +294,29 @@ export const GoogleMeetTranscriptsSidebar: React.FC<GoogleMeetTranscriptsSidebar
               );
             })}
 
-            {/* If speaking and either no transcripts exist or last transcript wasn't from current speaker */}
-            {isListening && interimText && (transcripts.length === 0 || transcripts[transcripts.length - 1]?.speaker !== currentSpeaker) && (
-              <div className="flex gap-3 text-left">
-                <div className="w-8 h-8 rounded-full bg-[#3c4043] border border-white/10 flex items-center justify-center text-xs font-semibold text-white uppercase shrink-0 mt-0.5">
-                  {currentSpeaker[0] || 'U'}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-baseline gap-2 mb-1">
-                    <span className="font-semibold text-xs text-white truncate max-w-[170px]">
-                      {currentSpeaker}
-                    </span>
-                    <span className="text-[10px] text-slate-400 font-normal">
-                      {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    </span>
+            {isListening &&
+              interimText &&
+              (grouped.length === 0 || grouped[grouped.length - 1]?.speaker !== currentSpeaker) && (
+                <div className="flex items-start gap-3 text-left">
+                  <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-[#f97316]/30 bg-[#f97316]/15 font-pixel text-[11px] uppercase text-[#fdba74]">
+                    {currentSpeaker[0] || 'U'}
                   </div>
-                  <p className="text-[13px] text-slate-300 leading-relaxed break-words">
-                    {interimText}
-                    <span className="inline-block w-1.5 h-3.5 ml-1 bg-[#fdba74] animate-pulse align-middle rounded-xs" />
-                  </p>
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-1 flex items-baseline justify-between gap-2">
+                      <span className="truncate text-[12px] font-medium text-white/90">
+                        {currentSpeaker}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-[#fdba74]/80">
+                        Speaking
+                      </span>
+                    </div>
+                    <p className="font-serif text-[14.5px] leading-[1.6] text-white/65 break-words">
+                      {interimText}
+                      <span className="ml-1 inline-block h-3.5 w-1 animate-pulse rounded-full bg-[#f97316] align-middle" />
+                    </p>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
           </div>
         </div>
       )}

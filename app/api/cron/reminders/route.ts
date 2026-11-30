@@ -27,109 +27,145 @@ export async function GET(req: Request) {
 
     const now = new Date();
     const nowMs = now.getTime();
+    const windowEndIso = new Date(nowMs + 28 * 60 * 60 * 1000).toISOString();
 
-    // 1. Fetch upcoming schedules across all users
+    // 1. SARGable range scan via idx_sched_starts + explicit column projection (no SELECT *)
     const schedulesResponse = await appwrite.databases.listDocuments(
       DATABASE_ID,
       SCHEDULES_COLLECTION,
       [
+        Query.greaterThanEqual('startsAt', now.toISOString()),
+        Query.lessThanEqual('startsAt', windowEndIso),
         Query.orderAsc('startsAt'),
-        Query.limit(200)
+        Query.select(['$id', 'meetingId', 'title', 'description', 'startsAt', 'duration', 'createdBy']),
+        Query.limit(200),
       ]
     );
 
+    // 2. Eliminate N+1: collect every candidate reminder notification ID before looping
+    // and check existence in a single batched Query.equal('$id', chunk) with $id projection.
+    interface PendingReminder {
+      kind: '1h' | '24h';
+      notifId: string;
+      schedule: any;
+    }
+    const pendingReminders: PendingReminder[] = [];
     let processedCount = 0;
-    let emailsSent = 0;
 
     for (const schedule of schedulesResponse.documents) {
       const startsAtTime = new Date(schedule.startsAt).getTime();
       const diffMins = (startsAtTime - nowMs) / 60000;
-      const meetingId = schedule.meetingId;
-      const title = schedule.title;
-      const description = schedule.description;
-      const durationMins = Number(schedule.duration || 60);
-      const userId = schedule.createdBy;
-
-      // Skip past meetings
       if (diffMins < 0) continue;
 
       processedCount++;
+      const meetingId = schedule.meetingId;
 
-      // Cache user email lookup per schedule
-      const userEmail = userId ? await getUserEmail(userId) : null;
+      if (diffMins > 30 && diffMins <= 60) {
+        pendingReminders.push({
+          kind: '1h',
+          notifId: getNotificationId('email_1h', meetingId),
+          schedule,
+        });
+      }
+      if (diffMins > 18 * 60 && diffMins <= 28 * 60) {
+        pendingReminders.push({
+          kind: '24h',
+          notifId: getNotificationId('email_24h', meetingId),
+          schedule,
+        });
+      }
+    }
+
+    const existingNotifIds = new Set<string>();
+    const uniqueCandidateIds = Array.from(new Set(pendingReminders.map((r) => r.notifId)));
+    const chunks: string[][] = [];
+    for (let i = 0; i < uniqueCandidateIds.length; i += 100) {
+      chunks.push(uniqueCandidateIds.slice(i, i + 100));
+    }
+    await Promise.all(
+      chunks.map(async (chunk) => {
+        const res = await appwrite.databases.listDocuments(
+          DATABASE_ID,
+          NOTIFICATIONS_COLLECTION,
+          [Query.equal('$id', chunk), Query.select(['$id']), Query.limit(100)]
+        );
+        for (const doc of res.documents) {
+          existingNotifIds.add(doc.$id);
+        }
+      })
+    );
+
+    // Deduplicate Clerk email lookups per user within this cron run
+    const emailCache = new Map<string, Promise<string | null>>();
+    const resolveUserEmail = (uid: string) => {
+      let pending = emailCache.get(uid);
+      if (!pending) {
+        pending = getUserEmail(uid);
+        emailCache.set(uid, pending);
+      }
+      return pending;
+    };
+
+    let emailsSent = 0;
+
+    for (const reminder of pendingReminders) {
+      if (existingNotifIds.has(reminder.notifId)) continue;
+
+      const { schedule, kind, notifId } = reminder;
+      const userId = schedule.createdBy;
+      const userEmail = userId ? await resolveUserEmail(userId) : null;
       if (!userEmail) continue;
 
-      // 1. Check for 1-Hour Prep Email (starts in 30 to 60 mins)
-      if (diffMins > 30 && diffMins <= 60) {
-        const email1hId = getNotificationId('email_1h', meetingId);
-        try {
-          // Check if already sent
-          await appwrite.databases.getDocument(DATABASE_ID, NOTIFICATIONS_COLLECTION, email1hId);
-        } catch (err: any) {
-          if (err.code === 404) {
-            // Not sent yet -> send email and record document
-            await send1HourPrepEmail({
-              meetingId,
-              title,
-              startsAt: schedule.startsAt,
-              duration: durationMins,
-              description,
-              recipientEmail: userEmail,
-            });
+      const durationMins = Number(schedule.duration || 60);
 
-            await appwrite.databases.createDocument(
-              DATABASE_ID,
-              NOTIFICATIONS_COLLECTION,
-              email1hId,
-              {
-                userId,
-                text: `1-Hour Prep Email sent: ${title}`,
-                read: true,
-                type: 'email',
-                createdAt: new Date().toISOString(),
-              }
-            );
+      if (kind === '1h') {
+        await send1HourPrepEmail({
+          meetingId: schedule.meetingId,
+          title: schedule.title,
+          startsAt: schedule.startsAt,
+          duration: durationMins,
+          description: schedule.description,
+          recipientEmail: userEmail,
+        });
 
-            emailsSent++;
+        await appwrite.databases.createDocument(
+          DATABASE_ID,
+          NOTIFICATIONS_COLLECTION,
+          notifId,
+          {
+            userId,
+            text: `1-Hour Prep Email sent: ${schedule.title}`,
+            read: true,
+            type: 'email',
+            createdAt: new Date().toISOString(),
           }
-        }
+        );
+      } else {
+        await sendTomorrowReminderEmail({
+          meetingId: schedule.meetingId,
+          title: schedule.title,
+          startsAt: schedule.startsAt,
+          duration: durationMins,
+          description: schedule.description,
+          recipientEmail: userEmail,
+        });
+
+        await appwrite.databases.createDocument(
+          DATABASE_ID,
+          NOTIFICATIONS_COLLECTION,
+          notifId,
+          {
+            userId,
+            text: `Email reminder sent for tomorrow: ${schedule.title}`,
+            read: true,
+            type: 'email',
+            createdAt: new Date().toISOString(),
+          }
+        );
       }
 
-      // 2. Check for Tomorrow / 24-Hour Reminder Email (starts in 18h to 28h)
-      if (diffMins > 18 * 60 && diffMins <= 28 * 60) {
-        const email24hId = getNotificationId('email_24h', meetingId);
-        try {
-          // Check if already sent
-          await appwrite.databases.getDocument(DATABASE_ID, NOTIFICATIONS_COLLECTION, email24hId);
-        } catch (err: any) {
-          if (err.code === 404) {
-            // Not sent yet -> send email and record document
-            await sendTomorrowReminderEmail({
-              meetingId,
-              title,
-              startsAt: schedule.startsAt,
-              duration: durationMins,
-              description,
-              recipientEmail: userEmail,
-            });
-
-            await appwrite.databases.createDocument(
-              DATABASE_ID,
-              NOTIFICATIONS_COLLECTION,
-              email24hId,
-              {
-                userId,
-                text: `Email reminder sent for tomorrow: ${title}`,
-                read: true,
-                type: 'email',
-                createdAt: new Date().toISOString(),
-              }
-            );
-
-            emailsSent++;
-          }
-        }
-      }
+      existingNotifIds.add(notifId);
+      emailsSent++;
     }
 
     return NextResponse.json({

@@ -13,8 +13,11 @@ export default authMiddleware({
     '/api/guest/session',
     '/api/stream/token',
     '/api/speechmatics/token',
+    '/api/soniox/token',
+    '/api/deepgram/token',
     '/api/cast-ai',
     '/api/chat',
+    '/api/meeting/memory',
     // Vercel Cron calls this without a Clerk session; the route checks CRON_SECRET itself.
     '/api/cron/reminders',
   ],

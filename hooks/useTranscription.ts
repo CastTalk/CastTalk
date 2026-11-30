@@ -34,9 +34,17 @@ export interface TranscriptLine {
   timestamp: number;
 }
 
+export type SttSlotState = 'idle' | 'queued' | 'active';
+
 export interface UseTranscriptionOptions {
   /** Optional callback fired whenever a transcript segment arrives */
   onTranscript?: (segment: { text: string; speaker: string; isPartial?: boolean }) => void;
+  /** Room-wide slot check: returns true if a concurrent STT slot is free for this user */
+  canOpenSlot?: () => boolean;
+  /** True when another speaker in the room is waiting in the queue -> fast standby release */
+  hasQueuedPeers?: () => boolean;
+  /** Notifies the room whenever this client transitions between idle / queued / active */
+  onSlotStateChange?: (state: SttSlotState) => void;
 }
 
 type ConnectionStatus = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'failed';
@@ -52,6 +60,8 @@ interface UseTranscriptionReturn {
   isPaused: boolean;
   /** Connection status for UI feedback ('connected' = armed and ready) */
   connectionStatus: ConnectionStatus;
+  /** Current room-wide STT slot state ('idle' | 'queued' | 'active') */
+  slotState: SttSlotState;
   /** Any error that occurred */
   error: string | null;
   /**
@@ -65,6 +75,8 @@ interface UseTranscriptionReturn {
   resume: () => void;
   /** Stop transcription — closes any session, the audio graph and owned mic capture */
   stop: () => void;
+  /** Wake a queued speaker immediately when a peer releases a slot */
+  notifySlotAvailable: () => void;
 }
 
 // AudioWorklet processor: batches render quanta (128 samples) into larger chunks so
@@ -97,12 +109,20 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
 `;
 
-/** Convert Float32 samples to Int16 PCM little-endian (Speechmatics `pcm_s16le`). */
-function float32ToPcm16(float32: Float32Array): ArrayBuffer {
+/**
+ * Convert Float32 samples to Int16 PCM little-endian with optional gentle gain boost
+ * and soft saturation (`tanh`) so quiet/distant voices remain crisp without clipping.
+ */
+function float32ToPcm16(float32: Float32Array, gain = 1): ArrayBuffer {
   const buffer = new ArrayBuffer(float32.length * 2);
   const view = new DataView(buffer);
   for (let i = 0; i < float32.length; i++) {
-    const s = Math.max(-1, Math.min(1, float32[i]));
+    let s = float32[i] * gain;
+    if (gain > 1.05 && Math.abs(s) > 0.75) {
+      // Soft knee limiter prevents harsh digital clipping on sudden loud peaks
+      s = Math.tanh(s);
+    }
+    s = Math.max(-1, Math.min(1, s));
     view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
   return buffer;
@@ -147,26 +167,53 @@ class Downsampler {
 const hasLiveAudio = (stream: MediaStream | null | undefined) =>
   !!stream && stream.getAudioTracks().some((t) => t.readyState === 'live');
 
-const TARGET_SAMPLE_RATE = 16000;
+export type SttProvider = 'deepgram' | 'soniox' | 'speechmatics';
+
+/** Active STT provider & its max concurrent live streams per account. */
+export const ACTIVE_STT_PROVIDER: SttProvider = (() => {
+  const configured = process.env.NEXT_PUBLIC_STT_PROVIDER?.toLowerCase();
+  if (configured === 'deepgram') return 'deepgram';
+  if (configured === 'soniox') return 'soniox';
+  return 'speechmatics';
+})();
+
+// Preserve full native 48kHz HD audio for Deepgram (zero downsampling distortion on
+// soft Filipino/English consonants like s/t/k/p/ng); keep 16kHz for Speechmatics/Soniox.
+const TARGET_SAMPLE_RATE = ACTIVE_STT_PROVIDER === 'deepgram' ? 48000 : 16000;
 const FRAME_MS = 100;
 
-// Speechmatics WebSocket URL — eu2 region
+export const STT_MAX_CONCURRENT_SLOTS =
+  ACTIVE_STT_PROVIDER === 'deepgram'
+    ? 50
+    : ACTIVE_STT_PROVIDER === 'soniox'
+      ? 10
+      : 2;
+
+// WebSocket endpoints
+const DEEPGRAM_WS_BASE = 'wss://api.deepgram.com/v1/listen';
+const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
 const SM_WS_BASE = 'wss://eu2.rt.speechmatics.com/v2';
 
-// Voice detection
-const VAD_THRESHOLD = 0.006; // RMS of a worklet chunk counted as speech
-const SPEECH_CHUNKS_TO_OPEN = 2; // consecutive speech chunks (~85ms) before opening a session
-const PRE_ROLL_MS = 500; // audio kept from before speech was detected
-const MAX_BACKLOG_MS = 10_000; // audio buffered while a session connects
-const IDLE_CLOSE_MS = 15_000; // silence after which the session is released
+// High-sensitivity voice detection & audio clarity
+const VAD_THRESHOLD = 0.0022; // ~2.7x more sensitive for quiet/soft speech & distant mics
+const SPEECH_CHUNKS_TO_OPEN = 1; // Wake immediately on first speech chunk (~42ms)
+const PRE_ROLL_MS = 900; // Keep 900ms of audio before VAD triggers so first syllables are never clipped
+const MAX_BACKLOG_MS = 10_000; // Audio buffered while queued or connecting (prevents lost words)
+// Deepgram has 50 slots — hold 12s across natural pauses so conversation context stays warm
+const IDLE_CLOSE_MS = ACTIVE_STT_PROVIDER === 'deepgram' ? 12_000 : 5_000;
+const IDLE_CLOSE_CONTENDED_MS = 2_200; // 2.2s silence → fast-release slot when a peer is queued!
+// Smooth adaptive mic boost for quiet speech (targets ~0.09 RMS, max 3.2x boost, never boosts dead silence)
+const AGC_TARGET_RMS = 0.09;
+const AGC_MIN_SPEECH_RMS = 0.0018;
+const AGC_MAX_GAIN = 3.2;
 
 // Failure handling
-const QUOTA_COOLDOWN_MS = 10_000; // Speechmatics' recommended wait after 4005
+const QUOTA_COOLDOWN_MS = 2_000; // Short jittered retry if two peers race on the last slot
 const MAX_CONSECUTIVE_FAILURES = 5;
 const ACK_TIMEOUT_MS = 15_000; // audio sent but not acknowledged → socket is dead
-const HEALTH_CHECK_INTERVAL_MS = 5_000;
+const HEALTH_CHECK_INTERVAL_MS = 2_000;
 
-type Phase = 'idle' | 'connecting' | 'open' | 'closing';
+type Phase = 'idle' | 'queued' | 'connecting' | 'open' | 'closing';
 
 export function useTranscription(options?: UseTranscriptionOptions): UseTranscriptionReturn {
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
@@ -174,6 +221,7 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
   const [isListening, setIsListening] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
+  const [slotState, setSlotState] = useState<SttSlotState>('idle');
   const [error, setError] = useState<string | null>(null);
 
   const optionsRef = useRef(options);
@@ -196,6 +244,7 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
   const generationRef = useRef(0); // bumped on every stop; stale async work checks it
 
   // Session state
+  const activeProviderRef = useRef<SttProvider>(ACTIVE_STT_PROVIDER);
   const wsRef = useRef<WebSocket | null>(null);
   const phaseRef = useRef<Phase>('idle');
   const seqNoRef = useRef(0);
@@ -208,6 +257,7 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
   const failuresRef = useRef(0);
   const reopenAfterCloseRef = useRef(false);
   const healthTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const sonioxFinalBufRef = useRef('');
 
   // Frame assembly
   const outputRateRef = useRef(TARGET_SAMPLE_RATE);
@@ -217,6 +267,14 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
   const downsamplerRef = useRef<Downsampler | null>(null);
 
   const openSessionRef = useRef<() => void>(() => {});
+  const slotStateRef = useRef<SttSlotState>('idle');
+
+  const updateSlotState = useCallback((next: SttSlotState) => {
+    if (slotStateRef.current === next) return;
+    slotStateRef.current = next;
+    setSlotState(next);
+    optionsRef.current?.onSlotStateChange?.(next);
+  }, []);
 
   const clearHealthTimer = () => {
     if (healthTimerRef.current) {
@@ -225,9 +283,25 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
     }
   };
 
+  /** Send provider-specific graceful end-of-audio frame. */
+  const sendEndOfAudio = (ws: WebSocket) => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      if (activeProviderRef.current === 'deepgram') {
+        ws.send(JSON.stringify({ type: 'CloseStream' }));
+      } else if (activeProviderRef.current === 'soniox') {
+        // Empty text frame signals end-of-audio in Soniox WebSocket API
+        ws.send('');
+      } else {
+        ws.send(JSON.stringify({ message: 'EndOfStream', last_seq_no: seqNoRef.current }));
+      }
+    } catch { /* ignore */ }
+  };
+
   /** Drop the socket without any graceful handshake (handlers detached first). */
   const dropSocket = useCallback(() => {
     clearHealthTimer();
+    sonioxFinalBufRef.current = '';
     const ws = wsRef.current;
     wsRef.current = null;
     if (ws) {
@@ -236,14 +310,13 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
       ws.onerror = null;
       ws.onclose = null;
       try {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ message: 'EndOfStream', last_seq_no: seqNoRef.current }));
-        }
+        sendEndOfAudio(ws);
         ws.close(1000);
       } catch { /* ignore */ }
     }
     phaseRef.current = 'idle';
-  }, []);
+    updateSlotState('idle');
+  }, [updateSlotState]);
 
   /** Tear down the audio graph and any capture we own. */
   const teardownAudio = useCallback(() => {
@@ -280,10 +353,26 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
     reopenAfterCloseRef.current = false;
   };
 
+  // Adaptive mic gain tracker (smoothly lifts quiet voices without pumping background noise)
+  const agcGainRef = useRef(1);
+
   const sendFrame = (ws: WebSocket, frame: Float32Array) => {
     if (ws.readyState !== WebSocket.OPEN) return;
     try {
-      ws.send(float32ToPcm16(frame));
+      // Compute frame RMS and smoothly adjust gain for quiet speech
+      let sum = 0;
+      for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
+      const rms = Math.sqrt(sum / Math.max(1, frame.length));
+      if (rms >= AGC_MIN_SPEECH_RMS) {
+        const desiredGain = Math.min(AGC_MAX_GAIN, Math.max(1, AGC_TARGET_RMS / rms));
+        // Fast attack if voice gets loud, gentle release when lifting soft speech
+        const alpha = desiredGain < agcGainRef.current ? 0.5 : 0.25;
+        agcGainRef.current = agcGainRef.current + (desiredGain - agcGainRef.current) * alpha;
+      } else {
+        // Slowly return to 1x during silence so background hiss isn't amplified
+        agcGainRef.current = agcGainRef.current + (1 - agcGainRef.current) * 0.1;
+      }
+      ws.send(float32ToPcm16(frame, agcGainRef.current));
       seqNoRef.current += 1;
       if (!awaitingAckSinceRef.current) awaitingAckSinceRef.current = Date.now();
     } catch { /* socket closing */ }
@@ -305,18 +394,37 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
       case 'open': {
         const ws = wsRef.current;
         if (ws) sendFrame(ws, frame);
-        if (now - lastSpeechAtRef.current > IDLE_CLOSE_MS && ws && ws.readyState === WebSocket.OPEN) {
-          // Release the session slot; finals still arrive before EndOfTranscript
+        // Dynamic fast-release: drop into standby after 2.2s of silence when another
+        // speaker is waiting in the room queue (vs 5s when nobody else is waiting).
+        const idleLimitMs = optionsRef.current?.hasQueuedPeers?.()
+          ? IDLE_CLOSE_CONTENDED_MS
+          : IDLE_CLOSE_MS;
+        if (now - lastSpeechAtRef.current > idleLimitMs && ws && ws.readyState === WebSocket.OPEN) {
+          // Release the session slot; remaining finals still arrive before close
           phaseRef.current = 'closing';
-          try {
-            ws.send(JSON.stringify({ message: 'EndOfStream', last_seq_no: seqNoRef.current }));
-          } catch { /* ignore */ }
+          sendEndOfAudio(ws);
         }
         return;
       }
       case 'connecting':
         pushBounded(backlogRef.current, frame, maxBacklogFrames);
         return;
+      case 'queued': {
+        // Keep buffering spoken audio in RAM while waiting for a slot so zero words are lost
+        pushBounded(backlogRef.current, frame, maxBacklogFrames);
+        const canClaim = optionsRef.current?.canOpenSlot ? optionsRef.current.canOpenSlot() : true;
+        if (canClaim && now >= cooldownUntilRef.current) {
+          openSessionRef.current();
+          return;
+        }
+        // If speaker stopped talking for IDLE_CLOSE_MS while queued, leave the queue cleanly
+        if (now - lastSpeechAtRef.current > IDLE_CLOSE_MS) {
+          backlogRef.current = [];
+          phaseRef.current = 'idle';
+          updateSlotState('idle');
+        }
+        return;
+      }
       case 'closing':
         if (reopenAfterCloseRef.current || speechRecently) {
           if (!reopenAfterCloseRef.current) {
@@ -335,12 +443,19 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
         if (speechRecently && now >= cooldownUntilRef.current) {
           backlogRef.current = [...preRollRef.current, frame];
           preRollRef.current = [];
-          openSessionRef.current();
+          const canClaim = optionsRef.current?.canOpenSlot ? optionsRef.current.canOpenSlot() : true;
+          if (canClaim) {
+            openSessionRef.current();
+          } else {
+            // All slots busy: enter room FIFO queue and buffer speech without firing 4005!
+            phaseRef.current = 'queued';
+            updateSlotState('queued');
+          }
         } else {
           pushBounded(preRollRef.current, frame, preRollFrames);
         }
     }
-  }, []);
+  }, [updateSlotState]);
 
   /** Worklet audio → VAD → resample → 100ms frames. */
   const handleAudioChunk = useCallback((samples: Float32Array) => {
@@ -375,19 +490,23 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
     }
   }, [handleFrame]);
 
-  /** Called when a socket ends for any reason. Decides whether to reopen. */
+  /** Called when a socket ends for any reason. Decides whether to reopen or queue. */
   const onSessionEnded = useCallback((opts: { quota?: boolean; failed?: boolean }) => {
+    const preservedBacklog = opts.quota ? backlogRef.current : [];
     dropSocket();
     setInterimText('');
     if (!isArmedRef.current) return;
 
     if (opts.quota) {
-      failuresRef.current += 1;
-      cooldownUntilRef.current = Date.now() + QUOTA_COOLDOWN_MS;
-      backlogRef.current = [];
+      // Two peers raced on the last slot: stay queued with preserved audio and a short jittered
+      // cooldown — notifySlotAvailable() wakes us immediately (<100ms) when a peer releases!
+      const jitter = Math.floor(Math.random() * 600);
+      cooldownUntilRef.current = Date.now() + QUOTA_COOLDOWN_MS + jitter;
+      backlogRef.current = preservedBacklog;
       reopenAfterCloseRef.current = false;
-      setConnectionStatus('reconnecting');
-      setError((prev) => prev ?? 'Caption capacity is full right now. Captions will resume automatically.');
+      phaseRef.current = 'queued';
+      updateSlotState('queued');
+      setConnectionStatus('connected');
       return;
     }
 
@@ -409,18 +528,355 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
     // Graceful close (idle). Reopen right away if speech started while closing.
     if (reopenAfterCloseRef.current) {
       reopenAfterCloseRef.current = false;
-      openSessionRef.current();
+      const canClaim = optionsRef.current?.canOpenSlot ? optionsRef.current.canOpenSlot() : true;
+      if (canClaim) {
+        openSessionRef.current();
+      } else {
+        phaseRef.current = 'queued';
+        updateSlotState('queued');
+      }
     }
-  }, [dropSocket]);
+  }, [dropSocket, updateSlotState]);
 
-  /** Open a Speechmatics session and flush the backlog once recognition starts. */
-  const openSession = useCallback(async () => {
-    if (phaseRef.current === 'connecting' || phaseRef.current === 'open') return;
-    phaseRef.current = 'connecting';
-    const generation = generationRef.current;
-    const isStale = () => generation !== generationRef.current || !isArmedRef.current;
+  const emitPartial = useCallback((rawText: string) => {
+    const partialText = rawText.trim();
+    if (partialText && /[a-zA-Z0-9À-ɏḀ-ỿ]/.test(partialText)) {
+      setInterimText(partialText);
+      optionsRef.current?.onTranscript?.({
+        text: partialText,
+        speaker: speakerNameRef.current,
+        isPartial: true,
+      });
+    }
+  }, []);
 
-    try {
+  const emitFinal = useCallback((rawText: string) => {
+    const finalText = rawText.trim();
+    if (!finalText || !/[a-zA-Z0-9À-ɏḀ-ỿ]/.test(finalText)) return;
+    setInterimText('');
+    optionsRef.current?.onTranscript?.({
+      text: finalText,
+      speaker: speakerNameRef.current,
+      isPartial: false,
+    });
+    setTranscript((prev) => {
+      const lastLine = prev[prev.length - 1];
+      const now = Date.now();
+      if (lastLine && lastLine.speaker === speakerNameRef.current && now - lastLine.timestamp < 8000) {
+        const updated = [...prev];
+        updated[updated.length - 1] = {
+          ...lastLine,
+          text: `${lastLine.text} ${finalText}`,
+          timestamp: now,
+        };
+        return updated;
+      }
+      return [...prev, { speaker: speakerNameRef.current, text: finalText, timestamp: now }];
+    });
+  }, []);
+
+  const startHealthMonitor = useCallback(
+    (ws: WebSocket, label: string) => {
+      clearHealthTimer();
+      healthTimerRef.current = setInterval(() => {
+        if (wsRef.current !== ws) return;
+        const pendingSince = awaitingAckSinceRef.current;
+        if (
+          ws.readyState !== WebSocket.OPEN ||
+          (pendingSince > 0 && Date.now() - pendingSince > ACK_TIMEOUT_MS)
+        ) {
+          console.warn(`[${label}] Session unresponsive — dropping it`);
+          onSessionEnded({ failed: true });
+        }
+      }, HEALTH_CHECK_INTERVAL_MS);
+    },
+    [onSessionEnded]
+  );
+
+  /** Open a Deepgram Nova-3 real-time WebSocket session (Taglish multilingual codeswitching). */
+  const openDeepgramSession = useCallback(
+    async (isStale: () => boolean) => {
+      const tokenRes = await fetch('/api/deepgram/token', { method: 'POST' });
+      const body = await tokenRes.json().catch(() => ({}));
+      if (!tokenRes.ok) {
+        // If DEEPGRAM_API_KEY is missing or balance is exhausted, fall back seamlessly to Speechmatics
+        if (body?.fallbackRecommended || tokenRes.status === 402 || tokenRes.status === 503) {
+          console.warn(
+            `[Deepgram] ${body?.error || `HTTP ${tokenRes.status}`} — falling back to Speechmatics`
+          );
+          activeProviderRef.current = 'speechmatics';
+          phaseRef.current = 'idle';
+          if (!isStale()) openSessionRef.current();
+          return;
+        }
+        throw new Error(body?.error || `Deepgram token request failed (${tokenRes.status})`);
+      }
+      const token = body?.token;
+      const scheme = body?.scheme === 'token' ? 'token' : 'bearer';
+      if (!token) throw new Error('No temporary token returned from Deepgram token endpoint');
+      if (isStale()) return;
+
+      const dgLanguage = process.env.NEXT_PUBLIC_DEEPGRAM_LANGUAGE?.trim() || 'multi';
+      const params = new URLSearchParams({
+        model: 'nova-3',
+        language: dgLanguage, // 'multi' (Taglish code-switching) or 'tl' (strict Tagalog)
+        encoding: 'linear16',
+        sample_rate: String(outputRateRef.current),
+        channels: '1',
+        interim_results: 'true',
+        punctuate: 'true',
+        smart_format: 'true',
+        // 350ms endpointing + 1000ms utterance_end gives Nova-3 full Taglish clause context
+        // instead of chopping glottal stops & multi-syllable Filipino words mid-phrase!
+        endpointing: '350',
+        utterance_end_ms: '1000',
+        vad_events: 'true',
+      });
+      // Bias multilingual detection strongly toward English & Tagalog/Filipino
+      if (dgLanguage === 'multi') {
+        params.append('language_hint', 'en');
+        params.append('language_hint', 'tl');
+      }
+
+      const ws = new WebSocket(`${DEEPGRAM_WS_BASE}?${params.toString()}`, [scheme, token]);
+      wsRef.current = ws;
+      
+      seqNoRef.current = 0;
+      awaitingAckSinceRef.current = 0;
+
+      ws.onopen = () => {
+        if (wsRef.current !== ws) return;
+        phaseRef.current = 'open';
+        failuresRef.current = 0;
+        cooldownUntilRef.current = 0;
+        setConnectionStatus('connected');
+        setError(null);
+
+        const backlog = backlogRef.current;
+        backlogRef.current = [];
+        backlog.forEach((frame) => sendFrame(ws, frame));
+
+        startHealthMonitor(ws, 'Deepgram');
+      };
+
+      ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
+        awaitingAckSinceRef.current = 0;
+
+        let msg: any;
+        try {
+          msg = JSON.parse(event.data as string);
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'Error' || msg.err_code) {
+          console.error('[Deepgram] Error message:', msg);
+          const isQuota =
+            msg.status === 429 ||
+            /quota|limit|rate|concurrent/i.test(String(msg.err_msg || msg.description || ''));
+          onSessionEnded(isQuota ? { quota: true } : { failed: true });
+          return;
+        }
+
+        if (msg.type === 'Results') {
+          const text = String(msg.channel?.alternatives?.[0]?.transcript || '');
+          if (text.trim()) {
+            if (msg.is_final) {
+              emitFinal(text);
+            } else {
+              emitPartial(text);
+            }
+          }
+        }
+      };
+
+      ws.onerror = (e) => {
+        console.warn('[Deepgram] WebSocket error:', e);
+      };
+
+      ws.onclose = (e) => {
+        if (wsRef.current !== ws) return;
+        const reasonLower = (e.reason || '').toLowerCase();
+        if (e.code === 1008 || reasonLower.includes('balance') || reasonLower.includes('payment')) {
+          console.warn('[Deepgram] Auth/balance close — falling back to Speechmatics');
+          activeProviderRef.current = 'speechmatics';
+          dropSocket();
+          if (isArmedRef.current) openSessionRef.current();
+          return;
+        }
+        const isQuota =
+          e.code === 4029 ||
+          reasonLower.includes('quota') ||
+          reasonLower.includes('limit') ||
+          reasonLower.includes('concurrent');
+        if (isQuota) {
+          onSessionEnded({ quota: true });
+        } else if (phaseRef.current === 'closing' || e.code === 1000) {
+          onSessionEnded({});
+        } else {
+          console.warn('[Deepgram] WebSocket closed unexpectedly:', e.code, e.reason);
+          onSessionEnded({ failed: true });
+        }
+      };
+    },
+    [dropSocket, emitFinal, emitPartial, onSessionEnded, startHealthMonitor]
+  );
+
+  /** Open a Soniox real-time WebSocket session (Taglish: English + Filipino/Tagalog). */
+  const openSonioxSession = useCallback(
+    async (isStale: () => boolean) => {
+      const tokenRes = await fetch('/api/soniox/token', { method: 'POST' });
+      if (!tokenRes.ok) {
+        const body = await tokenRes.json().catch(() => ({}));
+        throw new Error(body.error || `Soniox token request failed (${tokenRes.status})`);
+      }
+      const { apiKey } = await tokenRes.json();
+      if (!apiKey) throw new Error('No temporary API key returned from Soniox token endpoint');
+      if (isStale()) return;
+
+      // Browser WebSocket auth uses Sec-WebSocket-Protocol subprotocol (never exposes master key)
+      const ws = new WebSocket(SONIOX_WS_URL, ['soniox-api-key', apiKey]);
+      wsRef.current = ws;
+      seqNoRef.current = 0;
+      awaitingAckSinceRef.current = 0;
+      sonioxFinalBufRef.current = '';
+
+      ws.onopen = () => {
+        if (wsRef.current !== ws) return;
+        ws.send(
+          JSON.stringify({
+            model: 'stt-rt-v6',
+            audio_format: 'pcm_s16le',
+            sample_rate: outputRateRef.current,
+            num_channels: 1,
+            language_hints: ['en', 'tl'], // English + Tagalog/Filipino (Taglish)
+            enable_endpoint_detection: true,
+            endpoint_latency_adjustment_level: 1,
+            max_endpoint_delay_ms: 1500,
+            idle_timeout_ms: 10000,
+          })
+        );
+
+        // Soniox begins accepting PCM16 audio frames immediately after the start config
+        phaseRef.current = 'open';
+        failuresRef.current = 0;
+        cooldownUntilRef.current = 0;
+        setConnectionStatus('connected');
+        setError(null);
+
+        const backlog = backlogRef.current;
+        backlogRef.current = [];
+        backlog.forEach((frame) => sendFrame(ws, frame));
+
+        startHealthMonitor(ws, 'Soniox');
+      };
+
+      ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
+        awaitingAckSinceRef.current = 0;
+
+        let msg: any;
+        try {
+          msg = JSON.parse(event.data as string);
+        } catch {
+          return;
+        }
+
+        if (msg.error_code) {
+          console.error('[Soniox] Error response:', msg.error_code, msg.error_message);
+          // If Soniox organization balance is exhausted (402), seamlessly fall back to
+          // Speechmatics for this meeting session so live captions never break.
+          if (msg.error_code === 402) {
+            console.warn('[Soniox] 402 balance exhausted — falling back to Speechmatics');
+            activeProviderRef.current = 'speechmatics';
+            dropSocket();
+            if (isArmedRef.current) {
+              openSessionRef.current();
+            }
+            return;
+          }
+          const isQuota =
+            msg.error_code === 429 ||
+            /concurrent|quota|limit|rate/i.test(String(msg.error_message || ''));
+          onSessionEnded(isQuota ? { quota: true } : { failed: true });
+          return;
+        }
+
+        let endpointReached = false;
+        let nonFinalParts = '';
+
+        if (Array.isArray(msg.tokens)) {
+          for (const token of msg.tokens) {
+            const text = typeof token?.text === 'string' ? token.text : '';
+            if (!text) continue;
+            if (text === '<end>' || text === '<fin>') {
+              endpointReached = true;
+              continue;
+            }
+            if (token.is_final) {
+              sonioxFinalBufRef.current += text;
+            } else {
+              nonFinalParts += text;
+            }
+          }
+        }
+
+        const committed = sonioxFinalBufRef.current;
+        const hitsSentenceBreak = committed.trim().length >= 30 && /[.?!]\s*$/.test(committed);
+
+        if ((endpointReached || hitsSentenceBreak) && committed.trim()) {
+          emitFinal(committed);
+          sonioxFinalBufRef.current = '';
+          if (nonFinalParts.trim()) emitPartial(nonFinalParts);
+        } else {
+          const liveDisplay = `${committed}${nonFinalParts}`.trim();
+          if (liveDisplay) emitPartial(liveDisplay);
+        }
+
+        if (msg.finished) {
+          if (sonioxFinalBufRef.current.trim()) {
+            emitFinal(sonioxFinalBufRef.current);
+            sonioxFinalBufRef.current = '';
+          }
+          onSessionEnded({});
+        }
+      };
+
+      ws.onerror = (e) => {
+        console.warn('[Soniox] WebSocket error:', e);
+      };
+
+      ws.onclose = (e) => {
+        if (wsRef.current !== ws) return;
+        if (sonioxFinalBufRef.current.trim()) {
+          emitFinal(sonioxFinalBufRef.current);
+          sonioxFinalBufRef.current = '';
+        }
+        const reasonLower = (e.reason || '').toLowerCase();
+        const isQuota =
+          e.code === 4005 ||
+          e.code === 4029 ||
+          reasonLower.includes('concurrent') ||
+          reasonLower.includes('quota') ||
+          reasonLower.includes('limit');
+        if (isQuota) {
+          console.warn('[Soniox] Concurrent/quota limit reached — waiting before retry');
+          onSessionEnded({ quota: true });
+        } else if (phaseRef.current === 'closing' || e.code === 1000) {
+          onSessionEnded({});
+        } else {
+          console.warn('[Soniox] WebSocket closed unexpectedly:', e.code, e.reason);
+          onSessionEnded({ failed: true });
+        }
+      };
+    },
+    [dropSocket, emitFinal, emitPartial, onSessionEnded, startHealthMonitor]
+  );
+
+  /** Open a Speechmatics real-time session (kept intact for instant switching). */
+  const openSpeechmaticsSession = useCallback(
+    async (isStale: () => boolean) => {
       const tokenRes = await fetch('/api/speechmatics/token', { method: 'POST' });
       if (!tokenRes.ok) {
         const body = await tokenRes.json().catch(() => ({}));
@@ -478,61 +934,23 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
             backlogRef.current = [];
             backlog.forEach((frame) => sendFrame(ws, frame));
 
-            clearHealthTimer();
-            healthTimerRef.current = setInterval(() => {
-              if (wsRef.current !== ws) return;
-              const pendingSince = awaitingAckSinceRef.current;
-              if (ws.readyState !== WebSocket.OPEN || (pendingSince > 0 && Date.now() - pendingSince > ACK_TIMEOUT_MS)) {
-                console.warn('[Speechmatics] Session unresponsive — dropping it');
-                onSessionEnded({ failed: true });
-              }
-            }, HEALTH_CHECK_INTERVAL_MS);
+            startHealthMonitor(ws, 'Speechmatics');
             break;
           }
 
           case 'AddPartialTranscript': {
             const partialText = (msg.results || [])
               .map((r: any) => r.alternatives?.[0]?.content || '')
-              .join(' ')
-              .trim();
-            if (partialText && /[a-zA-Z0-9À-ɏḀ-ỿ]/.test(partialText)) {
-              setInterimText(partialText);
-              optionsRef.current?.onTranscript?.({
-                text: partialText,
-                speaker: speakerNameRef.current,
-                isPartial: true,
-              });
-            }
+              .join(' ');
+            emitPartial(partialText);
             break;
           }
 
           case 'AddTranscript': {
             const finalText = (msg.results || [])
               .map((r: any) => r.alternatives?.[0]?.content || '')
-              .join(' ')
-              .trim();
-            if (finalText && /[a-zA-Z0-9À-ɏḀ-ỿ]/.test(finalText)) {
-              setInterimText('');
-              optionsRef.current?.onTranscript?.({
-                text: finalText,
-                speaker: speakerNameRef.current,
-                isPartial: false,
-              });
-              setTranscript((prev) => {
-                const lastLine = prev[prev.length - 1];
-                const now = Date.now();
-                if (lastLine && lastLine.speaker === speakerNameRef.current && now - lastLine.timestamp < 8000) {
-                  const updated = [...prev];
-                  updated[updated.length - 1] = {
-                    ...lastLine,
-                    text: `${lastLine.text} ${finalText}`,
-                    timestamp: now,
-                  };
-                  return updated;
-                }
-                return [...prev, { speaker: speakerNameRef.current, text: finalText, timestamp: now }];
-              });
-            }
+              .join(' ');
+            emitFinal(finalText);
             break;
           }
 
@@ -568,12 +986,42 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
           onSessionEnded({ failed: true });
         }
       };
+    },
+    [dropSocket, emitFinal, emitPartial, onSessionEnded, startHealthMonitor]
+  );
+
+  /** Open a live STT session using whichever provider is active in NEXT_PUBLIC_STT_PROVIDER. */
+  const openSession = useCallback(async () => {
+    if (phaseRef.current === 'connecting' || phaseRef.current === 'open') return;
+    phaseRef.current = 'connecting';
+    updateSlotState('active');
+    const generation = generationRef.current;
+    const isStale = () => generation !== generationRef.current || !isArmedRef.current;
+
+    try {
+      if (activeProviderRef.current === 'deepgram') {
+        await openDeepgramSession(isStale);
+      } else if (activeProviderRef.current === 'soniox') {
+        await openSonioxSession(isStale);
+      } else {
+        await openSpeechmaticsSession(isStale);
+      }
     } catch (err: any) {
       if (isStale()) return;
-      console.error('[useTranscription] session open failed:', err);
+      console.error(`[useTranscription:${activeProviderRef.current}] session open failed:`, err);
       onSessionEnded({ failed: true });
     }
-  }, [onSessionEnded]);
+  }, [onSessionEnded, openDeepgramSession, openSonioxSession, openSpeechmaticsSession, updateSlotState]);
+
+  /** Called immediately by the room queue when a peer releases an STT slot. */
+  const notifySlotAvailable = useCallback(() => {
+    if (!isArmedRef.current || phaseRef.current !== 'queued') return;
+    const canClaim = optionsRef.current?.canOpenSlot ? optionsRef.current.canOpenSlot() : true;
+    if (!canClaim) return;
+    // Clear any short 4005 jitter cooldown since we just received an authoritative peer release
+    cooldownUntilRef.current = 0;
+    openSessionRef.current();
+  }, []);
 
   useEffect(() => {
     openSessionRef.current = () => { void openSession(); };
@@ -707,5 +1155,18 @@ export function useTranscription(options?: UseTranscriptionOptions): UseTranscri
     setIsPaused(false);
   }, []);
 
-  return { transcript, interimText, isListening, isPaused, connectionStatus, error, start, pause, resume, stop };
+  return {
+    transcript,
+    interimText,
+    isListening,
+    isPaused,
+    connectionStatus,
+    slotState,
+    error,
+    start,
+    pause,
+    resume,
+    stop,
+    notifySlotAvailable,
+  };
 }

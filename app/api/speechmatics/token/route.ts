@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getCaller } from '@/lib/caller';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 
 // Never prerender at build time: every request needs the live session/DB.
 export const dynamic = 'force-dynamic';
@@ -20,9 +21,17 @@ export const dynamic = 'force-dynamic';
 export async function POST() {
   // Public route so guests in a call get captions; still requires a member or a
   // valid guest session.
-  if (!getCaller()) {
+  const caller = getCaller();
+  if (!caller) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
+  const rl = checkRateLimit({
+    namespace: 'api:speechmatics-token',
+    identifier: caller.id,
+    limit: 15,
+    windowMs: 5 * 60_000,
+  });
+  if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
   const apiKey = process.env.SPEECHMATICS_API_KEY;
 
   if (!apiKey) {

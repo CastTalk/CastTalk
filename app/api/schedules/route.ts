@@ -4,6 +4,8 @@ import { auth } from '@clerk/nextjs';
 import { Query, ID } from 'node-appwrite';
 import crypto from 'crypto';
 import { getUserEmail, sendScheduledConfirmationEmail, send1HourPrepEmail, sendTomorrowReminderEmail } from '@/lib/mail-templates';
+import { getOrFetch, invalidateUserScheduleData } from '@/lib/server-cache';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 
 // Never prerender at build time: every request needs the live session/DB.
 export const dynamic = 'force-dynamic';
@@ -24,6 +26,13 @@ export async function POST(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:schedules:write',
+      identifier: activeUserId,
+      limit: 20,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { meetingId, title, description, startsAt, duration, meetingType } = await req.json();
 
@@ -79,21 +88,33 @@ export async function POST(req: Request) {
 
     } catch (err: any) {
       if (err.code === 404) {
-        // Document does not exist, create it new
-        document = await appwrite.databases.createDocument(
-          DATABASE_ID,
-          COLLECTION_ID,
-          meetingId,
-          {
+        // Document does not exist, create it new (handle concurrent 409 duplicate create idempotently)
+        try {
+          document = await appwrite.databases.createDocument(
+            DATABASE_ID,
+            COLLECTION_ID,
             meetingId,
-            title,
-            description: description || '',
-            startsAt,
-            duration: Number(duration),
-            meetingType,
-            createdBy: activeUserId
+            {
+              meetingId,
+              title,
+              description: description || '',
+              startsAt,
+              duration: Number(duration),
+              meetingType,
+              createdBy: activeUserId
+            }
+          );
+        } catch (createErr: any) {
+          if (createErr?.code === 409) {
+            const existing = await appwrite.databases.getDocument(DATABASE_ID, COLLECTION_ID, meetingId);
+            if (existing.createdBy !== activeUserId) {
+              return NextResponse.json({ error: 'Unauthorized: Schedule belongs to a different user' }, { status: 403 });
+            }
+            invalidateUserScheduleData(activeUserId);
+            return NextResponse.json({ success: true, schedule: existing, duplicate: true });
           }
-        );
+          throw createErr;
+        }
 
         const formattedTime = new Date(startsAt).toLocaleString('en-US', {
           month: 'short',
@@ -115,51 +136,88 @@ export async function POST(req: Request) {
           }
         ).catch((e: any) => console.error('[Create Scheduled Notification Error]:', e));
 
-        // Send email notifications
-        getUserEmail(activeUserId)
-          .then(async (userEmail) => {
-            if (!userEmail) return;
+        // Await email delivery (scheduled meetings only, capped at 3.5s) so serverless
+        // runtimes finish SMTP without stalling meeting creation if SMTP fails/hangs.
+        if (meetingType !== 'instant') try {
+          const userEmail = await getUserEmail(activeUserId);
+          if (userEmail) {
+            const emailJobs: Promise<any>[] = [
+              sendScheduledConfirmationEmail({
+                meetingId,
+                title,
+                startsAt,
+                duration: Number(duration),
+                description,
+                recipientEmail: userEmail,
+              }).catch((e: any) => console.error('[Confirmation Email Error]:', e?.message || e)),
+            ];
 
-            // 1. Send confirmation email
-            await sendScheduledConfirmationEmail({
-              meetingId,
-              title,
-              startsAt,
-              duration: Number(duration),
-              description,
-              recipientEmail: userEmail,
-            }).catch((e: any) => console.error('[Confirmation Email Error]:', e));
-
-            // Calculate diffMins for immediate reminders if scheduled near start time
             const nowMs = Date.now();
             const startsAtTime = new Date(startsAt).getTime();
             const diffMins = (startsAtTime - nowMs) / 60000;
 
-            // 2. If starts in 30-60 mins, send 1-hour prep email immediately
-            if (diffMins > 30 && diffMins <= 60) {
-              await send1HourPrepEmail({
-                meetingId,
-                title,
-                startsAt,
-                duration: Number(duration),
-                description,
-                recipientEmail: userEmail,
-              }).catch((e: any) => console.error('[Immediate 1-Hour Email Error]:', e));
+            // If starts in 5-65 mins, send 1-hour prep email immediately & record dedupe doc
+            if (diffMins > 5 && diffMins <= 65) {
+              const email1hId = getNotificationId('email_1h', meetingId);
+              emailJobs.push(
+                send1HourPrepEmail({
+                  meetingId,
+                  title,
+                  startsAt,
+                  duration: Number(duration),
+                  description,
+                  recipientEmail: userEmail,
+                })
+                  .then(() =>
+                    appwrite.databases
+                      .createDocument(DATABASE_ID, 'notifications', email1hId, {
+                        userId: activeUserId,
+                        text: `1-Hour Prep Email sent: ${title}`,
+                        read: true,
+                        type: 'email',
+                        createdAt: new Date().toISOString(),
+                      })
+                      .catch(() => {})
+                  )
+                  .catch((e: any) => console.error('[Immediate 1-Hour Email Error]:', e?.message || e))
+              );
             }
 
-            // 3. If starts tomorrow (18h to 28h), send tomorrow reminder email immediately
+            // If starts tomorrow (18h to 28h), send tomorrow reminder email immediately
             if (diffMins > 18 * 60 && diffMins <= 28 * 60) {
-              await sendTomorrowReminderEmail({
-                meetingId,
-                title,
-                startsAt,
-                duration: Number(duration),
-                description,
-                recipientEmail: userEmail,
-              }).catch((e: any) => console.error('[Immediate Tomorrow Email Error]:', e));
+              const email24hId = getNotificationId('email_24h', meetingId);
+              emailJobs.push(
+                sendTomorrowReminderEmail({
+                  meetingId,
+                  title,
+                  startsAt,
+                  duration: Number(duration),
+                  description,
+                  recipientEmail: userEmail,
+                })
+                  .then(() =>
+                    appwrite.databases
+                      .createDocument(DATABASE_ID, 'notifications', email24hId, {
+                        userId: activeUserId,
+                        text: `Email reminder sent for tomorrow: ${title}`,
+                        read: true,
+                        type: 'email',
+                        createdAt: new Date().toISOString(),
+                      })
+                      .catch(() => {})
+                  )
+                  .catch((e: any) => console.error('[Immediate Tomorrow Email Error]:', e?.message || e))
+              );
             }
-          })
-          .catch((e: any) => console.error('[Send Scheduled Emails Error]:', e));
+
+            await Promise.race([
+              Promise.allSettled(emailJobs),
+              new Promise((r) => setTimeout(r, 3500)),
+            ]);
+          }
+        } catch (e: any) {
+          console.error('[Send Scheduled Emails Error]:', e?.message || e);
+        }
 
 
 
@@ -168,6 +226,7 @@ export async function POST(req: Request) {
       }
     }
 
+    invalidateUserScheduleData(activeUserId);
     return NextResponse.json({ success: true, schedule: document });
   } catch (error: any) {
     console.error('[Create Schedule API Error]:', error);
@@ -181,29 +240,48 @@ export async function GET(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:schedules:get',
+      identifier: activeUserId,
+      limit: 30,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
-    const response = await appwrite.databases.listDocuments(
-      DATABASE_ID,
-      COLLECTION_ID,
-      [
-        Query.equal('createdBy', activeUserId),
-        Query.orderDesc('startsAt'),
-        Query.limit(100)
-      ]
+    // Server-side Redis-backed cache (2m TTL, immediately DEL-invalidated on POST/DELETE/join)
+    // Uses explicit column projection (no SELECT *) + indexed (createdBy, startsAt).
+    const schedules = await getOrFetch(
+      `schedules:${activeUserId}`,
+      120_000,
+      async () => {
+        const response = await appwrite.databases.listDocuments(
+          DATABASE_ID,
+          COLLECTION_ID,
+          [
+            Query.equal('createdBy', activeUserId),
+            Query.orderDesc('startsAt'),
+            Query.select(['$id', 'meetingId', 'title', 'description', 'startsAt', 'duration', 'meetingType', 'createdBy']),
+            Query.limit(100)
+          ]
+        );
+
+        return response.documents.map((doc: any) => ({
+          id: doc.$id,
+          meetingId: doc.meetingId,
+          title: doc.title,
+          description: doc.description,
+          startsAt: doc.startsAt,
+          duration: doc.duration,
+          meetingType: doc.meetingType,
+          createdBy: doc.createdBy
+        }));
+      }
     );
 
-    const schedules = response.documents.map((doc: any) => ({
-      id: doc.$id,
-      meetingId: doc.meetingId,
-      title: doc.title,
-      description: doc.description,
-      startsAt: doc.startsAt,
-      duration: doc.duration,
-      meetingType: doc.meetingType,
-      createdBy: doc.createdBy
-    }));
-
-    return NextResponse.json({ schedules });
+    return NextResponse.json(
+      { schedules },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (error: any) {
     console.error('[Get Schedules API Error]:', error);
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
@@ -216,6 +294,13 @@ export async function DELETE(req: Request) {
     if (!activeUserId) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    const rl = checkRateLimit({
+      namespace: 'db:schedules:write',
+      identifier: activeUserId,
+      limit: 20,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
     const { searchParams } = new URL(req.url);
     const meetingId = searchParams.get('meetingId');
@@ -271,6 +356,7 @@ export async function DELETE(req: Request) {
         [
           Query.equal('meetingId', meetingId),
           Query.notEqual('createdBy', activeUserId),
+          Query.select(['$id', 'createdBy']),
           Query.limit(100)
         ]
       );
@@ -299,6 +385,10 @@ export async function DELETE(req: Request) {
           // Delete participant's schedule entry
           await appwrite.databases.deleteDocument(DATABASE_ID, COLLECTION_ID, doc.$id)
             .catch((e: any) => console.error('[Delete Participant Schedule Error]:', e));
+
+          if (doc.createdBy) {
+            invalidateUserScheduleData(doc.createdBy);
+          }
         })
       );
     } catch (e: any) {
@@ -325,6 +415,7 @@ export async function DELETE(req: Request) {
       )
     );
 
+    invalidateUserScheduleData(activeUserId);
     return NextResponse.json({ success: true, message: 'Schedule hard deleted from database' });
   } catch (error: any) {
     console.error('[Delete Schedule API Error]:', error);

@@ -335,14 +335,26 @@ const MeetingSetup = ({
   if (callTimeNotArrived)
     return (
       <Alert
-        title={`Your Meeting has not started yet. It is scheduled for ${callStartsAt.toLocaleString()}`}
+        heading="Meeting not started yet"
+        title="This room will open once the scheduled start time arrives."
+        scheduledTime={callStartsAt.toLocaleString('en-US', {
+          weekday: 'short',
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        })}
+        showScheduleLink
       />
     );
 
   if (callHasEnded)
     return (
       <Alert
-        title="The call has been ended by the host"
+        heading="Meeting ended"
+        title="The call has been ended by the host."
         iconUrl="/icons/call-ended.svg"
       />
     );
