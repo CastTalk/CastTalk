@@ -1518,25 +1518,127 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
   // (pagehide, not visibilitychange: switching apps on a phone must not end the call.)
   const meetingStartedAtRef = useRef<string>(new Date().toISOString());
   const meetingTranscriptsRef = useRef<TranscriptItem[]>([]);
-  const syncedTranscriptCountRef = useRef(0);
+  const displayNameRef = useRef<string>(displayName);
+  const syncedUtteranceKeysRef = useRef<Set<string>>(new Set());
   const memoryFinalizedRef = useRef(false);
   const memorySyncInFlightRef = useRef(false);
+
+  useEffect(() => {
+    displayNameRef.current = displayName;
+  }, [displayName]);
+
+  const getUtteranceSyncKey = useCallback(
+    (u: { speaker: string; text: string }) =>
+      `${u.speaker.trim().toLowerCase()}|${u.text.trim().toLowerCase().slice(0, 160)}`,
+    []
+  );
 
   useEffect(() => {
     meetingTranscriptsRef.current = meetingTranscripts;
   }, [meetingTranscripts]);
 
+  // Instant reconnect / late-join hydration from active Redis live buffer (1 GET, 0 DB calls, no browser cache).
+  // Reads ONLY `ct:v1:mm:live:{meetingId}` so old ended sessions never bleed into a fresh meeting.
+  useEffect(() => {
+    const meetingId = call?.id;
+    if (!meetingId) return;
+
+    let cancelled = false;
+    syncedUtteranceKeysRef.current = new Set();
+    memoryFinalizedRef.current = false;
+
+    const hydrateLiveTranscripts = async () => {
+      try {
+        const res = await fetch(
+          `/api/meeting/memory?meetingId=${encodeURIComponent(meetingId)}&mode=live`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const recoveredRaw: Array<{
+          id?: string;
+          userId?: string;
+          speaker?: string;
+          text?: string;
+          timestamp?: number;
+        }> = Array.isArray(data?.utterances) ? data.utterances : [];
+        if (recoveredRaw.length === 0 || cancelled) return;
+
+        const recoveredItems: TranscriptItem[] = [];
+        for (let i = 0; i < recoveredRaw.length; i++) {
+          const u = recoveredRaw[i];
+          const text = typeof u?.text === 'string' ? u.text.trim() : '';
+          if (!text) continue;
+          const speaker = (typeof u?.speaker === 'string' && u.speaker.trim()) || 'Participant';
+          const timestamp = Number(u?.timestamp) || Date.now();
+          const key = getUtteranceSyncKey({ speaker, text });
+          const isLocal = Boolean(
+            (u?.userId && user?.id && u.userId === user.id) ||
+              (displayNameRef.current && speaker.toLowerCase() === displayNameRef.current.toLowerCase())
+          );
+          // Mark recovered lines as already stored in Redis so we never redundantly re-upload them
+          syncedUtteranceKeysRef.current.add(key);
+          recoveredItems.push({
+            id: typeof u?.id === 'string' && u.id.trim() ? u.id : `rec-${timestamp}-${i}`,
+            userId:
+              typeof u?.userId === 'string' && u.userId.trim()
+                ? u.userId
+                : isLocal && user?.id
+                  ? user.id
+                  : `recovered-${speaker.toLowerCase().replace(/\s+/g, '-')}`,
+            speaker,
+            text,
+            timestamp,
+            isLocal,
+          });
+        }
+
+        if (recoveredItems.length === 0 || cancelled) return;
+
+        setMeetingTranscripts((prev) => {
+          const seenIds = new Set<string>();
+          const seenKeys = new Set<string>();
+          const merged: TranscriptItem[] = [];
+          for (const item of [...recoveredItems, ...prev]) {
+            const k = getUtteranceSyncKey(item);
+            if (seenIds.has(item.id) || seenKeys.has(k)) continue;
+            seenIds.add(item.id);
+            seenKeys.add(k);
+            merged.push(item);
+          }
+          return merged.sort((a, b) => a.timestamp - b.timestamp).slice(-250);
+        });
+      } catch {
+        // Non-fatal: meeting continues normally even if Redis hydration fails
+      }
+    };
+
+    void hydrateLiveTranscripts();
+    return () => {
+      cancelled = true;
+    };
+  }, [call?.id, getUtteranceSyncKey]);
+
   const buildMemoryPayload = useCallback(
-    (action: 'chunk' | 'finalize') => {
+    (action: 'chunk' | 'finalize', callEnded = false) => {
       if (!call?.id) return null;
       const all = meetingTranscriptsRef.current;
-      const startIdx = syncedTranscriptCountRef.current;
-      const unsent = all.slice(startIdx).map((t) => ({
-        id: t.id,
-        speaker: t.speaker,
-        text: t.text,
-        timestamp: t.timestamp,
-      }));
+      const unsent: Array<{ id: string; userId: string; speaker: string; text: string; timestamp: number }> = [];
+      const unsentKeys: string[] = [];
+
+      for (const t of all) {
+        const key = getUtteranceSyncKey(t);
+        if (syncedUtteranceKeysRef.current.has(key)) continue;
+        unsentKeys.push(key);
+        unsent.push({
+          id: t.id,
+          userId: t.userId,
+          speaker: t.speaker,
+          text: t.text,
+          timestamp: t.timestamp,
+        });
+      }
+
       const customMeta = (call.state?.custom || {}) as Record<string, any>;
       const title =
         (typeof customMeta.title === 'string' && customMeta.title.trim()) ||
@@ -1559,6 +1661,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
       return {
         payload: {
           action,
+          callEnded,
           meetingId: call.id,
           title,
           startedAt: meetingStartedAtRef.current,
@@ -1566,15 +1669,15 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
           participantIds,
           utterances: unsent,
         },
-        nextSyncedCount: all.length,
+        unsentKeys,
         hasTranscripts: all.length > 0,
       };
     },
-    [call, displayName, user?.id]
+    [call, displayName, getUtteranceSyncKey, user?.id]
   );
 
   // Periodic live chunk sync strictly to Upstash Redis (ZERO Appwrite DB writes while live):
-  // Fires when >= 8 new final utterances accumulate or every 35s if unsent utterances exist.
+  // Fires when >= 10 new final utterances accumulate or every 30s if unsent utterances exist (0 calls when silent).
   const syncLiveChunkToRedis = useCallback(async () => {
     if (memorySyncInFlightRef.current || memoryFinalizedRef.current) return;
     const built = buildMemoryPayload('chunk');
@@ -1588,7 +1691,9 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
         body: JSON.stringify(built.payload),
       });
       if (res.ok) {
-        syncedTranscriptCountRef.current = built.nextSyncedCount;
+        for (const k of built.unsentKeys) {
+          syncedUtteranceKeysRef.current.add(k);
+        }
       }
     } catch {
       // Non-fatal: unsent utterances stay buffered for the next chunk or finalize
@@ -1597,31 +1702,38 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
     }
   }, [buildMemoryPayload]);
 
-  // Trigger chunk flush when 12+ new final utterances have accumulated
+  // Trigger chunk flush when 10+ new final utterances have accumulated
   useEffect(() => {
-    const unsentCount = meetingTranscripts.length - syncedTranscriptCountRef.current;
-    if (unsentCount >= 12) {
+    let unsentCount = 0;
+    for (const t of meetingTranscripts) {
+      if (!syncedUtteranceKeysRef.current.has(getUtteranceSyncKey(t))) {
+        unsentCount++;
+      }
+    }
+    if (unsentCount >= 10) {
       void syncLiveChunkToRedis();
     }
-  }, [meetingTranscripts.length, syncLiveChunkToRedis]);
+  }, [meetingTranscripts, getUtteranceSyncKey, syncLiveChunkToRedis]);
 
-  // Steady 60s heartbeat flush for active discussions (< 12 utterances in window)
-  // Conserves Upstash Free Tier commands while keeping live CastAI context fresh.
+  // Steady 30s heartbeat flush for active discussions (strictly 0 Redis calls when silent)
+  // Minimizes loss window on sudden network drops while conserving Upstash Free Tier quota.
   useEffect(() => {
     if (!call?.id) return;
     const timer = window.setInterval(() => {
       void syncLiveChunkToRedis();
-    }, 60_000);
+    }, 30_000);
     return () => window.clearInterval(timer);
   }, [call?.id, syncLiveChunkToRedis]);
 
   const flushFinalizeMemory = useCallback(
-    (useBeacon = false) => {
+    (useBeacon = false, callEnded = false) => {
       if (memoryFinalizedRef.current) return;
-      const built = buildMemoryPayload('finalize');
+      const built = buildMemoryPayload('finalize', callEnded);
       if (!built || !built.hasTranscripts) return;
       memoryFinalizedRef.current = true;
-      syncedTranscriptCountRef.current = built.nextSyncedCount;
+      for (const k of built.unsentKeys) {
+        syncedUtteranceKeysRef.current.add(k);
+      }
 
       const body = JSON.stringify(built.payload);
       if (useBeacon && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
@@ -2532,6 +2644,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
               <div className="h-full w-[372px]">
                 <GoogleMeetCastAISidebar
                   onClose={() => setActiveSidebar(null)}
+                  meetingId={call?.id}
                   transcripts={meetingTranscripts}
                   userName={displayName}
                   onOpenTranscripts={() => setActiveSidebar('transcripts')}
@@ -2610,6 +2723,7 @@ const MeetingRoom = ({ lobbyMicOn = true, lobbyCameraOn = true }: { lobbyMicOn?:
               <GoogleMeetCastAISidebar
                 inDrawer
                 onClose={() => setActiveSidebar(null)}
+                meetingId={call?.id}
                 transcripts={meetingTranscripts}
                 userName={displayName}
                 onOpenTranscripts={() => setActiveSidebar('transcripts')}

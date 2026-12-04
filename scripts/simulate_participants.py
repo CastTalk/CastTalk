@@ -18,8 +18,8 @@ Usage:
 # ==============================================================================
 # EDIT ONLY THESE TWO VALUES
 # ==============================================================================
-MEETING_LINK = "http://localhost:3000/meeting/fyv-emvy-lvb"
-PARTICIPANTS = 5  # Number of simulated participants to join (recommended: 1 - 9)
+MEETING_LINK = "https://casttalkai.vercel.app/meeting/ugu-tszx-ost"
+PARTICIPANTS = 3  # Number of simulated participants to join (recommended: 1 - 9)
 # ==============================================================================
 
 # Optional tuning (leave as-is unless you want to customize)

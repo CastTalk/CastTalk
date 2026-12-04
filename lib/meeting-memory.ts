@@ -38,7 +38,9 @@ const DATABASE_ID = 'castdb';
 const COLLECTION_ID = 'meeting_memories';
 
 // Tight Free-Tier TTLs & caps so Redis storage stays tiny and never leaks orphaned keys
-const LIVE_TTL_SEC = 4 * 60 * 60; // 4h max while meeting is live (deleted immediately on finalize!)
+const LIVE_TTL_SEC = 4 * 60 * 60; // 4h max while meeting is actively live
+const LIVE_RECONNECT_TTL_SEC = 15 * 60; // 15m grace window after leave/drop so disconnected users recover cleanly, then auto-evicts
+const MAX_LIVE_UTTERANCES = 180; // Bounded raw transcript ring buffer inside ct:v1:mm:live:{id} (~35KB max, 0 extra keys)
 const MEM_CACHE_TTL_SEC = 6 * 60 * 60; // 6h hot read-through cache (re-warms from Appwrite on miss)
 const USER_INDEX_TTL_SEC = 6 * 60 * 60; // 6h Tier-1 user index
 const MAX_USER_INDEX_ENTRIES = 15; // Prune older meetings from Redis Hash so it never grows unbounded
@@ -50,6 +52,7 @@ const userIndexKey = (userId: string) => `ct:v1:mm:u:${userId}:idx`;
 
 export interface TranscriptUtterance {
   id?: string;
+  userId?: string;
   speaker: string;
   text: string;
   timestamp: number;
@@ -105,12 +108,19 @@ export interface MeetingOverviewIndexEntry {
 
 interface LiveMeetingRedisState {
   memory: ConsolidatedMeetingMemory;
-  /** Dedup set of utterance fingerprints already processed (capped at 400) */
+  /** Dedup set of utterance fingerprints already processed (capped at 200) */
   seenHashes: string[];
   /** Buffered utterances waiting for the next consolidation pass */
   pendingUtterances: TranscriptUtterance[];
+  /** Bounded ring buffer of recent raw utterances (max 180) for instant rejoin / late-join hydration */
+  utterances?: TranscriptUtterance[];
   /** Recent chunk digests kept in Redis for live context even before LLM consolidation */
   recentChunks: Array<{ at: string; text: string }>;
+}
+
+export interface LiveMeetingRecovery {
+  memory: ConsolidatedMeetingMemory;
+  utterances: TranscriptUtterance[];
 }
 
 const STOP_WORDS = new Set([
@@ -422,13 +432,14 @@ export async function ingestLiveMeetingChunk(params: {
   utterances: TranscriptUtterance[];
 }): Promise<{ buffered: number; consolidated: boolean; chunkCount: number }> {
   const nowIso = new Date().toISOString();
-  const existingState =
-    (await redisGetJson<LiveMeetingRedisState>(liveKey(params.meetingId))) || {
-      memory: createEmptyMemory(params),
-      seenHashes: [],
-      pendingUtterances: [],
-      recentChunks: [],
-    };
+  const cachedLive = await redisGetJson<LiveMeetingRedisState>(liveKey(params.meetingId));
+  const existingState: LiveMeetingRedisState = cachedLive || {
+    memory: createEmptyMemory(params),
+    seenHashes: [],
+    pendingUtterances: [],
+    utterances: [],
+    recentChunks: [],
+  };
 
   // Merge title & participants cleanly (never downgrade a real title back to raw meetingId)
   const mem = existingState.memory;
@@ -448,6 +459,7 @@ export async function ingestLiveMeetingChunk(params: {
       new Set([...mem.participantIds, ...params.participantIds.filter(Boolean)])
     ).slice(0, 50);
   }
+  mem.status = 'live';
   mem.endedAt = nowIso;
   mem.updatedAt = nowIso;
 
@@ -459,15 +471,37 @@ export async function ingestLiveMeetingChunk(params: {
     const h = utteranceHash(u);
     if (seenSet.has(h)) continue;
     seenSet.add(h);
+    const ts = Number(u.timestamp) || Date.now();
     freshUtterances.push({
+      id: typeof u.id === 'string' && u.id.trim() ? u.id.slice(0, 80) : `rec-${h}-${ts}`,
+      userId: typeof u.userId === 'string' && u.userId.trim() ? u.userId.slice(0, 80) : undefined,
       speaker: (u.speaker || 'Participant').slice(0, 60),
-      text: u.text.trim().slice(0, 600),
-      timestamp: Number(u.timestamp) || Date.now(),
+      text: u.text.trim().slice(0, 500),
+      timestamp: ts,
     });
+  }
+
+  // Skip unnecessary Redis writes when a duplicate/empty chunk carries nothing new
+  if (freshUtterances.length === 0 && cachedLive) {
+    return {
+      buffered: 0,
+      consolidated: false,
+      chunkCount: existingState.memory.chunkCount,
+    };
+  }
+  if (freshUtterances.length === 0 && !cachedLive) {
+    return {
+      buffered: 0,
+      consolidated: false,
+      chunkCount: 0,
+    };
   }
 
   existingState.seenHashes = Array.from(seenSet).slice(-200);
   existingState.pendingUtterances = [...existingState.pendingUtterances, ...freshUtterances].slice(-45);
+  existingState.utterances = [...(existingState.utterances || []), ...freshUtterances].slice(
+    -MAX_LIVE_UTTERANCES
+  );
 
   if (freshUtterances.length > 0) {
     const chunkText = freshUtterances.map((u) => `${u.speaker}: ${u.text}`).join(' | ').slice(0, 600);
@@ -526,24 +560,36 @@ export async function finalizeMeetingMemory(params: {
   participants?: string[];
   participantIds?: string[];
   utterances?: TranscriptUtterance[];
+  /** True only when the entire call has permanently ended (e.g. End Call for Everyone). */
+  callEnded?: boolean;
 }): Promise<ConsolidatedMeetingMemory | null> {
   const nowIso = new Date().toISOString();
   const liveState = await redisGetJson<LiveMeetingRedisState>(liveKey(params.meetingId));
 
   const seenSet = new Set(liveState?.seenHashes || []);
   const pending: TranscriptUtterance[] = [...(liveState?.pendingUtterances || [])];
+  const freshUtterances: TranscriptUtterance[] = [];
 
   for (const u of params.utterances || []) {
     if (!u?.text || !u.text.trim()) continue;
     const h = utteranceHash(u);
     if (seenSet.has(h)) continue;
     seenSet.add(h);
-    pending.push({
+    const ts = Number(u.timestamp) || Date.now();
+    const cleaned: TranscriptUtterance = {
+      id: typeof u.id === 'string' && u.id.trim() ? u.id.slice(0, 80) : `rec-${h}-${ts}`,
+      userId: typeof u.userId === 'string' && u.userId.trim() ? u.userId.slice(0, 80) : undefined,
       speaker: (u.speaker || 'Participant').slice(0, 60),
-      text: u.text.trim().slice(0, 600),
-      timestamp: Number(u.timestamp) || Date.now(),
-    });
+      text: u.text.trim().slice(0, 500),
+      timestamp: ts,
+    };
+    pending.push(cleaned);
+    freshUtterances.push(cleaned);
   }
+
+  const preservedUtterances = [...(liveState?.utterances || []), ...freshUtterances].slice(
+    -MAX_LIVE_UTTERANCES
+  );
 
   let memory: ConsolidatedMeetingMemory = liveState?.memory || createEmptyMemory(params);
 
@@ -607,13 +653,60 @@ export async function finalizeMeetingMemory(params: {
     }
   }
 
-  // 2. Warm Redis read-through cache and DELETE the temporary live buffer immediately
-  //    so finalized meetings never duplicate storage or leave orphaned live keys in Redis.
+  // 2. Warm Redis read-through cache.
+  //    - If the meeting explicitly ended (`callEnded: true`), delete the live buffer immediately.
+  //    - Otherwise (single participant disconnected/refreshed/left mid-call), shrink the live
+  //      buffer's TTL to a tight 15m reconnect window so they recover transcripts & CastAI context
+  //      if they rejoin, while auto-evicting cleanly if the call truly finished.
   await redisSetJson(memCacheKey(params.meetingId), memory, MEM_CACHE_TTL_SEC);
-  void redisDel(liveKey(params.meetingId));
+  if (params.callEnded) {
+    void redisDel(liveKey(params.meetingId));
+  } else if (preservedUtterances.length > 0) {
+    const reconnectState: LiveMeetingRedisState = {
+      memory,
+      seenHashes: Array.from(seenSet).slice(-200),
+      pendingUtterances: [],
+      utterances: preservedUtterances,
+      recentChunks: liveState?.recentChunks || [],
+    };
+    void redisSetJson(liveKey(params.meetingId), reconnectState, LIVE_RECONNECT_TTL_SEC);
+  } else {
+    void redisDel(liveKey(params.meetingId));
+  }
   await syncUserIndices(memory);
 
   return memory;
+}
+
+/**
+ * Live-ONLY Recovery Read (1 single Redis GET, 0 Appwrite DB queries):
+ * Used when a participant reconnects after bad internet / page refresh / late join,
+ * and by in-meeting CastAI (`/api/cast-ai`).
+ * Strictly reads `ct:v1:mm:live:{meetingId}` ONLY — never pulls old ended meetings from DB,
+ * guaranteeing zero stale cross-session transcript leaks if a room link is reused later.
+ */
+export async function getLiveMeetingRecovery(
+  meetingId: string
+): Promise<LiveMeetingRecovery | null> {
+  if (!meetingId || !isRedisConfigured()) return null;
+  const live = await redisGetJson<LiveMeetingRedisState>(liveKey(meetingId));
+  if (!live) return null;
+
+  const utterances = Array.isArray(live.utterances) ? live.utterances : [];
+  const hasMemory = Boolean(
+    live.memory &&
+      (live.memory.summary ||
+        live.memory.topics?.length > 0 ||
+        live.memory.decisions?.length > 0 ||
+        live.memory.actionItems?.length > 0)
+  );
+
+  if (utterances.length === 0 && !hasMemory) return null;
+
+  return {
+    memory: live.memory,
+    utterances,
+  };
 }
 
 function docToMemory(doc: any): ConsolidatedMeetingMemory {

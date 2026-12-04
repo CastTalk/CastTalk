@@ -34,6 +34,7 @@ export interface MeetingAIChatThread {
 
 interface GoogleMeetCastAISidebarProps {
   onClose: () => void;
+  meetingId?: string;
   transcripts: TranscriptItem[];
   userName?: string;
   onOpenTranscripts?: () => void;
@@ -54,6 +55,7 @@ function makeThreadTitle(prompt: string): string {
 
 export const GoogleMeetCastAISidebar: React.FC<GoogleMeetCastAISidebarProps> = ({
   onClose,
+  meetingId,
   transcripts,
   userName = 'You',
   onOpenTranscripts,
@@ -144,7 +146,9 @@ export const GoogleMeetCastAISidebar: React.FC<GoogleMeetCastAISidebarProps> = (
       const res = await fetch('/api/cast-ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
         body: JSON.stringify({
+          meetingId,
           messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
           transcripts,
           userName,

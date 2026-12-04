@@ -3,6 +3,7 @@ import { getCaller } from '@/lib/caller';
 import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import {
   finalizeMeetingMemory,
+  getLiveMeetingRecovery,
   getMeetingMemory,
   ingestLiveMeetingChunk,
   TranscriptUtterance,
@@ -68,6 +69,7 @@ export async function POST(req: Request) {
           .slice(-80)
           .map((u: any) => ({
             id: typeof u?.id === 'string' ? u.id.slice(0, 80) : undefined,
+            userId: typeof u?.userId === 'string' ? u.userId.slice(0, 80) : undefined,
             speaker: typeof u?.speaker === 'string' ? u.speaker.trim().slice(0, 60) : 'Participant',
             text: typeof u?.text === 'string' ? u.text.trim().slice(0, 600) : '',
             timestamp: Number(u?.timestamp) || Date.now(),
@@ -83,6 +85,7 @@ export async function POST(req: Request) {
         participants,
         participantIds,
         utterances,
+        callEnded: Boolean(body?.callEnded),
       });
       return NextResponse.json(
         { success: true, finalized: Boolean(memory), memory },
@@ -110,12 +113,15 @@ export async function POST(req: Request) {
 }
 
 /**
- * GET /api/meeting/memory?meetingId=xxx
- * Redis-first read-through lookup of a meeting's consolidated memory.
+ * GET /api/meeting/memory?meetingId=xxx[&mode=live]
+ * - mode=live: Reads ONLY the active Redis live session buffer (`ct:v1:mm:live:{meetingId}`)
+ *   for instant reconnect / late-join hydration (1 Redis GET, 0 Appwrite DB queries, never
+ *   returns old ended meetings). Accessible to signed-in members AND signed call guests.
+ * - default: Redis-first read-through lookup of a meeting's consolidated memory (members only).
  */
 export async function GET(req: Request) {
   const caller = getCaller();
-  if (!caller || caller.kind !== 'member') {
+  if (!caller) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
@@ -128,9 +134,28 @@ export async function GET(req: Request) {
   if (!rl.allowed) return rateLimitResponse(rl.retryAfterSec);
 
   const { searchParams } = new URL(req.url);
-  const meetingId = searchParams.get('meetingId')?.trim();
+  const meetingId = searchParams.get('meetingId')?.trim().slice(0, 64);
+  const mode = searchParams.get('mode');
   if (!meetingId) {
     return NextResponse.json({ error: 'meetingId is required' }, { status: 400 });
+  }
+
+  // Live session recovery (rejoin after disconnect / refresh / late join):
+  // Reads ONLY active Redis live key -> zero DB queries, zero stale historical bleed.
+  if (mode === 'live') {
+    const recovery = await getLiveMeetingRecovery(meetingId);
+    return NextResponse.json(
+      {
+        memory: recovery?.memory ?? null,
+        utterances: recovery?.utterances ?? [],
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
+  }
+
+  // Historical / finalized memory lookup requires a signed-in member with ownership
+  if (caller.kind !== 'member') {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   const memory = await getMeetingMemory(meetingId);
